@@ -166,25 +166,25 @@ mod tests {
     fn exact_beats_prefix_and_longest_prefix_wins() {
         let cfg = GatewayConfig::from_toml_str(
             r#"
-            [upstreams.vehicle]
+            [upstreams.orders]
             servers = ["http://127.0.0.1:8000"]
 
             [upstreams.auth]
             servers = ["http://127.0.0.1:8001"]
 
             [[routes]]
-            name = "vehicles-protected"
-            prefix = "/api/v1/vehicles"
-            upstream = "vehicle"
+            name = "orders-protected"
+            prefix = "/api/v1/orders"
+            upstream = "orders"
 
             [[routes]]
-            name = "vehicles-health"
-            exact = "/api/v1/vehicles/health/"
-            upstream = "vehicle"
+            name = "orders-health"
+            exact = "/api/v1/orders/health/"
+            upstream = "orders"
 
             [[routes]]
-            name = "vehicles-public"
-            prefix = "/api/v1/vehicles/public"
+            name = "orders-public"
+            prefix = "/api/v1/orders/public"
             upstream = "auth"
         "#,
         )
@@ -194,35 +194,35 @@ mod tests {
 
         assert_eq!(
             router
-                .match_request(&Method::GET, "/api/v1/vehicles/health/")
+                .match_request(&Method::GET, "/api/v1/orders/health/")
                 .unwrap()
                 .name,
-            "vehicles-health"
+            "orders-health"
         );
         assert_eq!(
             router
-                .match_request(&Method::GET, "/api/v1/vehicles/public/list")
+                .match_request(&Method::GET, "/api/v1/orders/public/list")
                 .unwrap()
                 .name,
-            "vehicles-public"
+            "orders-public"
         );
         assert_eq!(
             router
-                .match_request(&Method::GET, "/api/v1/vehicles/42")
+                .match_request(&Method::GET, "/api/v1/orders/42")
                 .unwrap()
                 .name,
-            "vehicles-protected"
+            "orders-protected"
         );
         assert_eq!(
             router
-                .match_request(&Method::GET, "/api/v1/vehicles")
+                .match_request(&Method::GET, "/api/v1/orders")
                 .unwrap()
                 .name,
-            "vehicles-protected"
+            "orders-protected"
         );
         // Segment boundary protection
         assert!(router
-            .match_request(&Method::GET, "/api/v1/vehicles_other")
+            .match_request(&Method::GET, "/api/v1/orders_other")
             .is_none());
     }
 }

@@ -1,7 +1,9 @@
 pub mod auth;
 pub mod config;
+pub mod jwt;
 pub mod proxy;
 pub mod ratelimit;
+pub mod redis_cache;
 pub mod router;
 pub mod server;
 pub mod upstream;

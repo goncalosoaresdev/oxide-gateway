@@ -36,7 +36,8 @@ impl RuntimeSnapshot {
         let request_id_header = HeaderName::from_str(&config.server.request_id_header)?;
 
         let (health_shutdown_tx, health_shutdown_rx) = watch::channel(false);
-        upstreams.spawn_health_checks(health_shutdown_rx);
+        upstreams.spawn_health_checks(health_shutdown_rx.clone());
+        auth.spawn_background_tasks(health_shutdown_rx);
 
         Ok(Self {
             config,
@@ -113,7 +114,7 @@ pub fn json_error(
         .expect("valid error response")
 }
 
-/// Generates or validates incoming `X-Request-Id` (mirrors Nginx `$fcm_request_id` map).
+/// Generates or validates incoming `X-Request-Id` (mirrors Nginx `$request_id` propagation).
 pub fn resolve_request_id(headers: &HeaderMap, header_name: &HeaderName) -> HeaderValue {
     if let Some(val) = headers.get(header_name) {
         if let Ok(s) = val.to_str() {

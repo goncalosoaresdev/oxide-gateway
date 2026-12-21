@@ -1,0 +1,193 @@
+# Production example configuration for Oxide Gateway.
+# Designed for OxidePHP microservices (HTTP/2 h2c multiplexing, in-memory
+# auth verification cache with singleflight coalescing, anti-spoofing header
+# stripping, and OxidePHP drain-aware active health checks).
+
+[server]
+listen = "0.0.0.0:8080"
+admin_listen = "127.0.0.1:9090"
+service_name = "oxide-gateway"
+max_connections = 8192
+max_body_bytes = 10485760          # 10 MiB
+header_read_timeout_secs = 10
+request_timeout_secs = 30
+drain_timeout_secs = 25
+request_id_header = "X-Request-Id"
+trust_forwarded_headers = true
+
+# ---------------------------------------------------------------------------
+# Upstreams (use protocol = "h2c" for OxidePHP services, "http1" otherwise)
+# ---------------------------------------------------------------------------
+[upstreams.auth_service]
+servers = ["http://auth-service:8000"]
+protocol = "h2c"
+connect_timeout_ms = 2000
+request_timeout_ms = 10000
+retries = 1
+[upstreams.auth_service.health_check]
+path = "/healthz"
+interval_secs = 5
+timeout_ms = 1000
+[upstreams.auth_service.circuit_breaker]
+enabled = true
+failure_threshold = 5
+open_duration_secs = 15
+
+[upstreams.catalog_service]
+servers = ["http://catalog-service:8000"]
+protocol = "h2c"
+connect_timeout_ms = 2000
+request_timeout_ms = 30000
+retries = 1
+[upstreams.catalog_service.health_check]
+path = "/healthz"
+interval_secs = 5
+timeout_ms = 1000
+[upstreams.catalog_service.circuit_breaker]
+enabled = true
+failure_threshold = 5
+open_duration_secs = 15
+
+[upstreams.orders_service]
+servers = ["http://orders-service:8000"]
+protocol = "h2c"
+connect_timeout_ms = 2000
+request_timeout_ms = 30000
+retries = 1
+[upstreams.orders_service.health_check]
+path = "/healthz"
+interval_secs = 5
+timeout_ms = 1000
+[upstreams.orders_service.circuit_breaker]
+enabled = true
+failure_threshold = 5
+open_duration_secs = 15
+
+[upstreams.billing_service]
+servers = ["http://billing-service:8000"]
+protocol = "h2c"
+connect_timeout_ms = 2000
+request_timeout_ms = 30000
+retries = 1
+[upstreams.billing_service.health_check]
+path = "/healthz"
+interval_secs = 5
+timeout_ms = 1000
+[upstreams.billing_service.circuit_breaker]
+enabled = true
+failure_threshold = 5
+open_duration_secs = 15
+
+# ---------------------------------------------------------------------------
+# Auth Verification Policy (replaces Nginx `auth_request` subrequests)
+# Caches verified auth context in Rust RAM (BLAKE3-hashed keys, singleflight
+# coalescing) and strips spoofed client headers automatically.
+# ---------------------------------------------------------------------------
+[auth.internal_verify]
+upstream = "auth_service"
+path = "/api/internal/verify"
+method = "GET"
+timeout_ms = 2000
+forward_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
+original_uri_header = "X-Original-URI"
+cache_key_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
+cache_ttl_secs = 15
+respect_cache_control = true
+cache_max_entries = 50000
+gateway_cache_hit_value = "GATEWAY-HIT"
+
+[auth.internal_verify.copy_response_headers]
+x-user-id = "X-User-Id"
+x-tenant-id = "X-Tenant-Id"
+x-workspace-id = "X-Workspace-Id"
+x-permissions = "X-Permissions"
+x-features = "X-Features"
+
+[auth.internal_verify.expose_response_headers]
+x-auth-cache = "X-Auth-Cache"
+
+[auth.internal_verify.static_inject_headers]
+X-Gateway-Secret = "${GATEWAY_SECRET}"
+
+# Optional upgrade: HMAC-SHA256 signed context headers
+# [auth.internal_verify.hmac_signature]
+# secret = "${GATEWAY_HMAC_SECRET}"
+# signed_headers = ["X-User-Id", "X-Tenant-Id", "X-Workspace-Id", "X-Permissions"]
+
+# Optional Phase 2: Local JWT / JWKS verification (fail-fast "prefilter" or zero-upstream "standalone")
+# [auth.internal_verify.jwt]
+# mode = "prefilter"                                  # "standalone" | "prefilter"
+# algorithm = "RS256"                                 # HS256/384/512, RS256/384/512, ES256/384, EdDSA
+# jwks_url = "http://auth-service:8000/.well-known/jwks.json"
+# issuers = ["oxide-auth"]
+# [auth.internal_verify.jwt.claim_headers]
+# sub = "X-User-Id"
+
+# Optional Phase 2: Direct Redis auth-cache read + write-through + Pub/Sub invalidation
+# [auth.internal_verify.redis]
+# url = "redis://redis:6379/0"
+# key_template = "auth:verify:{token_sha256}:{header:x-tenant-id}:{header:x-workspace-id}"
+# timeout_ms = 150
+# write_through = true
+# write_ttl_secs = 60
+# invalidation_channel = "oxide:auth:invalidate"
+# [auth.internal_verify.redis.json_headers]
+# user_id = "X-User-Id"
+# tenant_id = "X-Tenant-Id"
+# workspace_id = "X-Workspace-Id"
+# permissions = "X-Permissions"
+# features = "X-Features"
+
+# ---------------------------------------------------------------------------
+# Public Auth, Health & Webhook Routes
+# ---------------------------------------------------------------------------
+[[routes]]
+name = "auth-public"
+prefix = "/api/v1/auth/"
+upstream = "auth_service"
+
+[[routes]]
+name = "session-public"
+prefix = "/api/v1/session"
+upstream = "auth_service"
+
+[[routes]]
+name = "catalog-health"
+exact = "/api/v1/catalog/health/"
+upstream = "catalog_service"
+
+[[routes]]
+name = "orders-health"
+exact = "/api/v1/orders/health/"
+upstream = "orders_service"
+
+[[routes]]
+name = "billing-health"
+exact = "/api/v1/billing/health/"
+upstream = "billing_service"
+
+[[routes]]
+name = "inbound-webhooks"
+prefix = "/api/v1/webhooks/"
+upstream = "billing_service"
+
+# ---------------------------------------------------------------------------
+# Protected Domain APIs (single DRY auth policy + optional per-tenant rate limit)
+# ---------------------------------------------------------------------------
+[[routes]]
+name = "catalog-api"
+prefix = "/api/v1/catalog"
+upstream = "catalog_service"
+auth = "internal_verify"
+
+[[routes]]
+name = "orders-api"
+prefix = "/api/v1/orders"
+upstream = "orders_service"
+auth = "internal_verify"
+
+[[routes]]
+name = "billing-api"
+prefix = "/api/v1/billing"
+upstream = "billing_service"
+auth = "internal_verify"
