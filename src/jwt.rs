@@ -390,13 +390,13 @@ mod tests {
             jwks_refresh_secs: 300,
             header: "authorization".into(),
             scheme: "Bearer".into(),
-            issuers: vec!["fcm-auth".into()],
-            audiences: vec!["fcm-api".into()],
+            issuers: vec!["oxide-auth".into()],
+            audiences: vec!["oxide-api".into()],
             leeway_secs: 10,
             cache_header_value: "JWT-LOCAL".into(),
             claim_headers: [
                 ("sub".into(), "X-User-Id".into()),
-                ("partner_id".into(), "X-Partner-Id".into()),
+                ("tenant_id".into(), "X-Tenant-Id".into()),
                 ("permissions".into(), "X-Permissions".into()),
             ]
             .into_iter()
@@ -413,11 +413,11 @@ mod tests {
             &Header::new(Algorithm::HS256),
             &serde_json::json!({
                 "sub": "42",
-                "iss": "fcm-auth",
-                "aud": "fcm-api",
+                "iss": "oxide-auth",
+                "aud": "oxide-api",
                 "exp": exp,
-                "partner_id": 7,
-                "permissions": ["vehicles.read", "vehicles.write"],
+                "tenant_id": 7,
+                "permissions": ["orders.read", "orders.write"],
             }),
             &EncodingKey::from_secret(b"unit-test-jwt-secret"),
         )
@@ -436,8 +436,8 @@ mod tests {
             .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap().to_string()))
             .collect();
         assert_eq!(map["x-user-id"], "42");
-        assert_eq!(map["x-partner-id"], "7");
-        assert_eq!(map["x-permissions"], "vehicles.read,vehicles.write");
+        assert_eq!(map["x-tenant-id"], "7");
+        assert_eq!(map["x-permissions"], "orders.read,orders.write");
         assert!(verified.remaining_ttl.unwrap().as_secs() > 100);
     }
 }

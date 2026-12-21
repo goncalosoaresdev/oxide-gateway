@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin oxide
 
 COPY --from=builder /build/target/release/oxide-gateway /usr/local/bin/oxide-gateway
-COPY examples/fcm-gateway.toml /etc/oxide-gateway/gateway.toml
+COPY examples/gateway.toml /etc/oxide-gateway/gateway.toml
 
 ENV MIMALLOC_EAGER_COMMIT=0
 ENV MIMALLOC_PURGE_DELAY=10

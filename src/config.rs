@@ -803,7 +803,7 @@ mod tests {
     fn parses_minimal_valid_config() {
         let toml = r#"
             [server]
-            service_name = "fcm-gateway"
+            service_name = "oxide-gateway"
 
             [upstreams.auth]
             servers = ["http://127.0.0.1:8001"]
@@ -814,7 +814,7 @@ mod tests {
             upstream = "auth"
         "#;
         let cfg = GatewayConfig::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.server.service_name, "fcm-gateway");
+        assert_eq!(cfg.server.service_name, "oxide-gateway");
         assert_eq!(cfg.upstreams["auth"].protocol, UpstreamProtocol::H2c);
         assert_eq!(cfg.routes.len(), 1);
     }

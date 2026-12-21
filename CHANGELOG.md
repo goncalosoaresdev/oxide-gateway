@@ -17,4 +17,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native **OxidePHP** upstream integration: HTTP/2 cleartext (`h2c`) upstream multiplexing, active `/healthz` probes detecting `503 {"status":"draining"}` on `SIGTERM`, Peak-EWMA + least-in-flight load balancing, circuit breaker, and idempotent retries.
 - Zero-copy streaming reverse proxy with streaming body size cap (`413`), SSE / `BinaryFileResponse` pass-through, RFC 9110 hop-by-hop header stripping, `X-Request-Id` propagation, and per-IP or per-header token-bucket rate limiting (`429`).
 - Isolated admin listener (`127.0.0.1:9090`) exposing `/healthz`, `/_oxide/stats` (JSON), `/metrics` (Prometheus), `POST /_oxide/cache/purge`, and `POST /_oxide/reload`.
-- Drop-in `examples/fcm-gateway.toml`, minimal non-root Docker image, Docker Compose template, and GitHub Actions CI + multi-arch (`linux/amd64`, `linux/arm64`) GHCR release workflows.
+- Drop-in `examples/gateway.toml`, minimal non-root Docker image, Docker Compose template, and GitHub Actions CI + multi-arch (`linux/amd64`, `linux/arm64`) GHCR release workflows.

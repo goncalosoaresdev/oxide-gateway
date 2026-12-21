@@ -13,7 +13,7 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
 ## Key Features
 
 - **3-Tier Zero-PHP Auth Engine**
-  - **Tier 1 — In-Memory Moka Cache + Singleflight**: Caches verified auth contexts in Rust RAM keyed by a **BLAKE3** hash of `(Authorization, X-Partner-Id, X-Section-Id)` (raw tokens are never stored in cache keys or logs), coalescing concurrent bursts into **1** resolution (`X-Auth-Cache: GATEWAY-HIT`).
+  - **Tier 1 — In-Memory Moka Cache + Singleflight**: Caches verified auth contexts in Rust RAM keyed by a **BLAKE3** hash of `(Authorization, X-Tenant-Id, X-Workspace-Id)` (raw tokens are never stored in cache keys or logs), coalescing concurrent bursts into **1** resolution (`X-Auth-Cache: GATEWAY-HIT`).
   - **Tier 2a — Local JWT & JWKS Verification**: Validates `HS*` / `RS*` / `ES*` / `EdDSA` JWTs and auto-refreshing JWKS endpoints directly in Rust (`mode = "standalone"` for zero-dependency stateless auth, or `mode = "prefilter"` to reject invalid/expired tokens at the edge before touching Redis or PHP, emitting `X-Auth-Cache: JWT-LOCAL`).
   - **Tier 2b — Direct Redis Auth Cache & Pub/Sub Invalidation**: Reads auth context JSON directly from Redis (`{token_sha256}`, `{token_blake3}`, `{header:...}`, `{jwt:...}` key templates, `X-Auth-Cache: REDIS-HIT`) with optional write-through and real-time Redis Pub/Sub invalidation across all gateway replicas.
   - **Tier 3 — Upstream Subrequest Fallback**: Transparently falls back to `/api/internal/verify` on cache misses, honoring `Cache-Control: max-age` / `no-store`.
@@ -23,7 +23,7 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
   - **Drain-Aware Active Health Checks** — Detects OxidePHP's `503 {"status":"draining"}` response on `SIGTERM` and immediately ejects draining tasks from rotation.
   - **Peak-EWMA + Least-In-Flight Load Balancing & Circuit Breaker** — Routes to the fastest, least-loaded healthy replica with automatic idempotent failover.
 - **Zero-Copy Streaming Reverse Proxy** — Streams request uploads (with streaming `max_body_bytes` enforcement -> `413`) and SSE / `BinaryFileResponse` / `StreamedResponse` downloads in constant O(1) memory.
-- **Per-Partner / Per-User Token-Bucket Rate Limiting** — Bounded in-memory rate limiting keyed by client IP or any verified header (e.g., `header:X-Partner-Id`).
+- **Per-Tenant / Per-User Token-Bucket Rate Limiting** — Bounded in-memory rate limiting keyed by client IP or any verified header (e.g., `header:X-Tenant-Id`).
 - **Zero-Downtime Operations** — Graceful `SIGTERM`/`SIGINT` draining, live config reload via `SIGHUP` or `POST /_oxide/reload`, on-demand auth cache purge (`POST /_oxide/cache/purge`), JSON stats (`/_oxide/stats`), and Prometheus `/metrics` on an isolated admin port.
 
 ---
@@ -40,13 +40,13 @@ docker build --target test .
 docker build -t oxide-gateway:latest .
 ```
 
-### 2. Validate & Run with the `fcm-poc` Config
+### 2. Validate & Run with the Example Config
 
 ```bash
 # Validate config syntax and required env vars
 docker run --rm \
   -e GATEWAY_SECRET=my-secret \
-  -v "$(pwd)/examples/fcm-gateway.toml:/etc/oxide-gateway/gateway.toml:ro" \
+  -v "$(pwd)/examples/gateway.toml:/etc/oxide-gateway/gateway.toml:ro" \
   oxide-gateway:latest --check-config
 
 # Run gateway on :8080 (admin stats/metrics on 127.0.0.1:9090)
@@ -54,11 +54,11 @@ docker run --rm \
   -p 8080:8080 \
   -p 127.0.0.1:9090:9090 \
   -e GATEWAY_SECRET=my-secret \
-  -v "$(pwd)/examples/fcm-gateway.toml:/etc/oxide-gateway/gateway.toml:ro" \
+  -v "$(pwd)/examples/gateway.toml:/etc/oxide-gateway/gateway.toml:ro" \
   oxide-gateway:latest
 ```
 
-See [`examples/fcm-gateway.toml`](examples/fcm-gateway.toml) for a complete drop-in replacement of an Nginx `auth_request` gateway.
+See [`examples/gateway.toml`](examples/gateway.toml) for a complete drop-in replacement of an Nginx `auth_request` gateway.
 
 ---
 

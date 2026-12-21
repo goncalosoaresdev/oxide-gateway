@@ -122,7 +122,7 @@ async fn start_gateway(
 }
 
 #[tokio::test]
-async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
+async fn auth_cache_singleflight_and_anti_spoofing() {
     let auth_calls = Arc::new(AtomicUsize::new(0));
     let auth_calls_clone = Arc::clone(&auth_calls);
 
@@ -143,10 +143,10 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header("x-user-id", "42")
-                        .header("x-partner-id", "partner-7")
-                        .header("x-section-id", "sec-1")
-                        .header("x-permissions", "vehicles.read,vehicles.write")
-                        .header("x-features", "telemetry")
+                        .header("x-tenant-id", "tenant-7")
+                        .header("x-workspace-id", "ws-1")
+                        .header("x-permissions", "catalog.read,catalog.write")
+                        .header("x-features", "analytics")
                         .header("x-auth-cache", "AUTH-REDIS-HIT")
                         .body(Full::new(Bytes::new()))
                         .unwrap();
@@ -180,19 +180,18 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     .await;
 
     let (vehicle_addr, _veh_stop) = spawn_http_mock(|req| async move {
-        if req.uri().path() == "/api/v1/vehicles/health/" {
+        if req.uri().path() == "/api/v1/catalog/health/" {
             return Response::builder()
                 .status(StatusCode::OK)
-                .body(Full::new(Bytes::from_static(br#"{"vehicle_health":"ok"}"#)))
+                .body(Full::new(Bytes::from_static(br#"{"catalog_health":"ok"}"#)))
                 .unwrap();
         }
         let payload = serde_json::json!({
             "path": req.uri().path(),
             "gateway_secret": req.headers().get("x-gateway-secret").and_then(|v| v.to_str().ok()),
             "user_id": req.headers().get("x-user-id").and_then(|v| v.to_str().ok()),
-            "partner_id": req.headers().get("x-partner-id").and_then(|v| v.to_str().ok()),
+            "tenant_id": req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()),
             "permissions": req.headers().get("x-permissions").and_then(|v| v.to_str().ok()),
-            "enforced": req.headers().get("x-permissions-enforced").and_then(|v| v.to_str().ok()),
             "request_id": req.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
         });
         Response::builder()
@@ -208,52 +207,51 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     let cfg = format!(
         r#"
         [server]
-        service_name = "fcm-gateway"
+        service_name = "oxide-gateway"
         max_body_bytes = 1024
 
         [upstreams.auth_service]
         servers = ["http://{auth_addr}"]
 
-        [upstreams.vehicle_service]
+        [upstreams.catalog_service]
         servers = ["http://{vehicle_addr}"]
 
-        [auth.fcm_verify]
+        [auth.internal_verify]
         upstream = "auth_service"
         path = "/api/internal/verify"
-        forward_headers = ["Authorization", "X-Partner-Id", "X-Section-Id"]
-        cache_key_headers = ["Authorization", "X-Partner-Id", "X-Section-Id"]
+        forward_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
+        cache_key_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
         cache_ttl_secs = 30
-        [auth.fcm_verify.copy_response_headers]
+        [auth.internal_verify.copy_response_headers]
         x-user-id = "X-User-Id"
-        x-partner-id = "X-Partner-Id"
-        x-section-id = "X-Section-Id"
+        x-tenant-id = "X-Tenant-Id"
+        x-workspace-id = "X-Workspace-Id"
         x-permissions = "X-Permissions"
         x-features = "X-Features"
-        [auth.fcm_verify.expose_response_headers]
+        [auth.internal_verify.expose_response_headers]
         x-auth-cache = "X-Auth-Cache"
-        [auth.fcm_verify.static_inject_headers]
+        [auth.internal_verify.static_inject_headers]
         X-Gateway-Secret = "super-secret-xyz"
-        X-Permissions-Enforced = "0"
 
         [[routes]]
-        exact = "/api/v1/vehicles/health/"
-        upstream = "vehicle_service"
+        exact = "/api/v1/catalog/health/"
+        upstream = "catalog_service"
 
         [[routes]]
         prefix = "/api/v1/auth/"
         upstream = "auth_service"
 
         [[routes]]
-        prefix = "/api/v1/vehicles"
-        upstream = "vehicle_service"
-        auth = "fcm_verify"
+        prefix = "/api/v1/catalog"
+        upstream = "catalog_service"
+        auth = "internal_verify"
         "#
     );
 
     let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
     let client = test_client();
 
-    // 1. Gateway /healthz matches fcm-gateway JSON contract
+    // 1. Gateway /healthz matches oxide-gateway JSON contract
     let resp = client
         .get(format!("http://{pub_addr}/healthz").parse().unwrap())
         .await
@@ -262,13 +260,13 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     assert!(resp.headers().contains_key("x-request-id"));
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["service"], "fcm-gateway");
+    assert_eq!(body["service"], "oxide-gateway");
     assert_eq!(body["status"], "ok");
 
-    // 2. Exact route `/api/v1/vehicles/health/` bypasses auth even though `/api/v1/vehicles` requires it
+    // 2. Exact route `/api/v1/catalog/health/` bypasses auth even though `/api/v1/catalog` requires it
     let resp = client
         .get(
-            format!("http://{pub_addr}/api/v1/vehicles/health/")
+            format!("http://{pub_addr}/api/v1/catalog/health/")
                 .parse()
                 .unwrap(),
         )
@@ -281,7 +279,7 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     let mut handles = Vec::new();
     for _ in 0..15 {
         let c = client.clone();
-        let uri = format!("http://{pub_addr}/api/v1/vehicles/123");
+        let uri = format!("http://{pub_addr}/api/v1/catalog/123");
         handles.push(tokio::spawn(async move {
             // Also try spoofing X-Gateway-Secret & X-User-Id — must be stripped and overwritten!
             let req = Request::builder()
@@ -321,9 +319,8 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
         ));
         assert_eq!(json["gateway_secret"], "super-secret-xyz");
         assert_eq!(json["user_id"], "42");
-        assert_eq!(json["partner_id"], "partner-7");
-        assert_eq!(json["permissions"], "vehicles.read,vehicles.write");
-        assert_eq!(json["enforced"], "0");
+        assert_eq!(json["tenant_id"], "tenant-7");
+        assert_eq!(json["permissions"], "catalog.read,catalog.write");
     }
     assert_eq!(
         auth_calls.load(Ordering::SeqCst),
@@ -333,7 +330,7 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
 
     // 4. Subsequent request hits gateway RAM cache and emits `X-Auth-Cache: GATEWAY-HIT`
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/456"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/456"))
         .header(header::AUTHORIZATION, "Bearer valid-token")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -357,7 +354,7 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     assert_eq!(purge_resp.status(), StatusCode::OK);
 
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/789"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/789"))
         .header(header::AUTHORIZATION, "Bearer valid-token")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -368,7 +365,7 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     // 6. `Cache-Control: no-store` from auth upstream is never cached
     for _ in 0..2 {
         let req = Request::builder()
-            .uri(format!("http://{pub_addr}/api/v1/vehicles/nostore"))
+            .uri(format!("http://{pub_addr}/api/v1/catalog/nostore"))
             .header(header::AUTHORIZATION, "Bearer no-store-token")
             .body(Full::new(Bytes::new()))
             .unwrap();
@@ -379,7 +376,7 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
 
     // 7. Invalid token returns 401 with auth-service JSON body passed through
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/123"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/123"))
         .header(header::AUTHORIZATION, "Bearer bad-token")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -407,9 +404,9 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
     let stats: serde_json::Value =
         serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(stats["auth"]["fcm_verify"]["cache_hits"], 1);
+    assert_eq!(stats["auth"]["internal_verify"]["cache_hits"], 1);
     assert!(
-        stats["auth"]["fcm_verify"]["coalesced_hits"]
+        stats["auth"]["internal_verify"]["coalesced_hits"]
             .as_u64()
             .unwrap()
             >= 1
@@ -430,7 +427,9 @@ async fn fcm_auth_cache_singleflight_and_anti_spoofing() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains("oxide_gateway_auth_cache_hits_total{policy=\"fcm_verify\"}"));
+    assert!(
+        metrics_text.contains("oxide_gateway_auth_cache_hits_total{policy=\"internal_verify\"}")
+    );
 
     let _ = shutdown_tx.send(true);
 }
@@ -693,7 +692,7 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
     let (svc_addr, _stop) = spawn_http_mock(|req| async move {
         let payload = serde_json::json!({
             "user_id": req.headers().get("x-user-id").and_then(|v| v.to_str().ok()),
-            "partner_id": req.headers().get("x-partner-id").and_then(|v| v.to_str().ok()),
+            "tenant_id": req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()),
             "permissions": req.headers().get("x-permissions").and_then(|v| v.to_str().ok()),
             "secret": req.headers().get("x-gateway-secret").and_then(|v| v.to_str().ok()),
         });
@@ -709,7 +708,7 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
 
     let cfg = format!(
         r#"
-        [upstreams.vehicle_service]
+        [upstreams.catalog_service]
         servers = ["http://{svc_addr}"]
 
         [auth.jwt_local]
@@ -720,15 +719,15 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
         mode = "standalone"
         algorithm = "HS256"
         secret = "my-jwt-signing-secret"
-        issuers = ["fcm-auth"]
+        issuers = ["oxide-auth"]
         [auth.jwt_local.jwt.claim_headers]
         sub = "X-User-Id"
-        partner_id = "X-Partner-Id"
+        tenant_id = "X-Tenant-Id"
         permissions = "X-Permissions"
 
         [[routes]]
-        prefix = "/api/v1/vehicles"
-        upstream = "vehicle_service"
+        prefix = "/api/v1/catalog"
+        upstream = "catalog_service"
         auth = "jwt_local"
         "#
     );
@@ -745,10 +744,10 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
         &Header::new(Algorithm::HS256),
         &serde_json::json!({
             "sub": "101",
-            "iss": "fcm-auth",
+            "iss": "oxide-auth",
             "exp": exp,
-            "partner_id": "p-55",
-            "permissions": ["vehicles.read", "vehicles.export"],
+            "tenant_id": "t-55",
+            "permissions": ["catalog.read", "catalog.export"],
         }),
         &EncodingKey::from_secret(b"my-jwt-signing-secret"),
     )
@@ -756,7 +755,7 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
 
     // 1. Valid JWT succeeds with zero auth-service upstream + strips spoofed headers
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/1"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/1"))
         .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
         .header("x-user-id", "SPOOFED")
         .header("x-gateway-secret", "SPOOFED")
@@ -773,13 +772,13 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
     let json: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(json["user_id"], "101");
-    assert_eq!(json["partner_id"], "p-55");
-    assert_eq!(json["permissions"], "vehicles.read,vehicles.export");
+    assert_eq!(json["tenant_id"], "t-55");
+    assert_eq!(json["permissions"], "catalog.read,catalog.export");
     assert_eq!(json["secret"], "gw-secret-jwt");
 
     // 2. Second request hits Moka RAM cache (`GATEWAY-HIT`)
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/2"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/2"))
         .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -795,12 +794,12 @@ async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
     // 3. Invalid signature rejected locally with 401
     let bad_jwt = encode(
         &Header::new(Algorithm::HS256),
-        &serde_json::json!({ "sub": "101", "iss": "fcm-auth", "exp": exp }),
+        &serde_json::json!({ "sub": "101", "iss": "oxide-auth", "exp": exp }),
         &EncodingKey::from_secret(b"wrong-secret"),
     )
     .unwrap();
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/vehicles/3"))
+        .uri(format!("http://{pub_addr}/api/v1/catalog/3"))
         .header(header::AUTHORIZATION, format!("Bearer {bad_jwt}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -849,11 +848,11 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
         let d = Sha256::digest(warm_jwt.as_bytes());
         d.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    let warm_redis_key = format!("fcm:auth:{warm_sha}:partner-9");
+    let warm_redis_key = format!("oxide:auth:{warm_sha}:tenant-9");
     let warm_redis_json = serde_json::json!({
         "user_id": "77",
-        "partner_id": "partner-9",
-        "permissions": ["invoices.read", "invoices.create"],
+        "tenant_id": "tenant-9",
+        "permissions": ["orders.read", "orders.create"],
         "features": ["billing_v2"]
     })
     .to_string();
@@ -870,8 +869,8 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
             Response::builder()
                 .status(StatusCode::OK)
                 .header("x-user-id", "88")
-                .header("x-partner-id", "partner-9")
-                .header("x-permissions", "invoices.admin")
+                .header("x-tenant-id", "tenant-9")
+                .header("x-permissions", "orders.admin")
                 .header("x-features", "billing_v2")
                 .header("x-auth-cache", "AUTH-MISS")
                 .body(Full::new(Bytes::new()))
@@ -901,45 +900,45 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
         [upstreams.auth_service]
         servers = ["http://{auth_addr}"]
 
-        [upstreams.invoice_service]
+        [upstreams.orders_service]
         servers = ["http://{inv_addr}"]
 
-        [auth.fcm_tiered]
+        [auth.tiered_verify]
         upstream = "auth_service"
         path = "/api/internal/verify"
-        forward_headers = ["Authorization", "X-Partner-Id"]
-        cache_key_headers = ["Authorization", "X-Partner-Id"]
+        forward_headers = ["Authorization", "X-Tenant-Id"]
+        cache_key_headers = ["Authorization", "X-Tenant-Id"]
         cache_ttl_secs = 60
-        [auth.fcm_tiered.copy_response_headers]
+        [auth.tiered_verify.copy_response_headers]
         x-user-id = "X-User-Id"
-        x-partner-id = "X-Partner-Id"
+        x-tenant-id = "X-Tenant-Id"
         x-permissions = "X-Permissions"
         x-features = "X-Features"
-        [auth.fcm_tiered.expose_response_headers]
+        [auth.tiered_verify.expose_response_headers]
         x-auth-cache = "X-Auth-Cache"
-        [auth.fcm_tiered.jwt]
+        [auth.tiered_verify.jwt]
         mode = "prefilter"
         algorithm = "HS256"
         secret = "shared-jwt-secret"
-        [auth.fcm_tiered.jwt.claim_headers]
+        [auth.tiered_verify.jwt.claim_headers]
         sub = "X-User-Id"
-        [auth.fcm_tiered.redis]
+        [auth.tiered_verify.redis]
         url = "redis://{redis_addr}/0"
-        key_template = "fcm:auth:{{token_sha256}}:{{header:x-partner-id}}"
+        key_template = "oxide:auth:{{token_sha256}}:{{header:x-tenant-id}}"
         timeout_ms = 500
         write_through = true
         write_ttl_secs = 60
         invalidation_channel = "oxide:auth:invalidate"
-        [auth.fcm_tiered.redis.json_headers]
+        [auth.tiered_verify.redis.json_headers]
         user_id = "X-User-Id"
-        partner_id = "X-Partner-Id"
+        tenant_id = "X-Tenant-Id"
         permissions = "X-Permissions"
         features = "X-Features"
 
         [[routes]]
-        prefix = "/api/v1/invoices"
-        upstream = "invoice_service"
-        auth = "fcm_tiered"
+        prefix = "/api/v1/orders"
+        upstream = "orders_service"
+        auth = "tiered_verify"
         "#
     );
 
@@ -951,9 +950,9 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
 
     // 1. Invalid JWT fails fast at Tier 2a (0 Redis lookups, 0 auth-service calls)
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/invoices/1"))
+        .uri(format!("http://{pub_addr}/api/v1/orders/1"))
         .header(header::AUTHORIZATION, "Bearer not-a-real-jwt")
-        .header("x-partner-id", "partner-9")
+        .header("x-tenant-id", "tenant-9")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = client.request(req).await.unwrap();
@@ -962,9 +961,9 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
 
     // 2. Warm token hits Redis directly (Tier 2b) -> ZERO auth-service calls!
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/invoices/2"))
+        .uri(format!("http://{pub_addr}/api/v1/orders/2"))
         .header(header::AUTHORIZATION, format!("Bearer {warm_jwt}"))
-        .header("x-partner-id", "partner-9")
+        .header("x-tenant-id", "tenant-9")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = client.request(req).await.unwrap();
@@ -978,14 +977,14 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
     let json: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(json["user_id"], "77");
-    assert_eq!(json["permissions"], "invoices.read,invoices.create");
+    assert_eq!(json["permissions"], "orders.read,orders.create");
     assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
 
     // 3. Cold token misses Redis -> falls back to auth-service -> writes through to Redis!
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/invoices/3"))
+        .uri(format!("http://{pub_addr}/api/v1/orders/3"))
         .header(header::AUTHORIZATION, format!("Bearer {cold_jwt}"))
-        .header("x-partner-id", "partner-9")
+        .header("x-tenant-id", "tenant-9")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = client.request(req).await.unwrap();
@@ -998,7 +997,7 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
         let d = Sha256::digest(cold_jwt.as_bytes());
         d.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    let cold_key = format!("fcm:auth:{cold_sha}:partner-9");
+    let cold_key = format!("oxide:auth:{cold_sha}:tenant-9");
     assert!(
         redis_store.lock().contains_key(&cold_key),
         "Write-through must populate Redis key for other gateway replicas"
@@ -1010,9 +1009,9 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
 
     // 5. Next request for `cold_jwt` now gets `REDIS-HIT` directly without hitting auth-service!
     let req = Request::builder()
-        .uri(format!("http://{pub_addr}/api/v1/invoices/4"))
+        .uri(format!("http://{pub_addr}/api/v1/orders/4"))
         .header(header::AUTHORIZATION, format!("Bearer {cold_jwt}"))
-        .header("x-partner-id", "partner-9")
+        .header("x-tenant-id", "tenant-9")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = client.request(req).await.unwrap();
@@ -1037,9 +1036,9 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
     let stats: serde_json::Value =
         serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(stats["auth"]["fcm_tiered"]["redis_hits"], 2);
-    assert_eq!(stats["auth"]["fcm_tiered"]["redis_misses"], 1);
-    assert_eq!(stats["auth"]["fcm_tiered"]["pubsub_invalidations"], 1);
+    assert_eq!(stats["auth"]["tiered_verify"]["redis_hits"], 2);
+    assert_eq!(stats["auth"]["tiered_verify"]["redis_misses"], 1);
+    assert_eq!(stats["auth"]["tiered_verify"]["pubsub_invalidations"], 1);
 
     let _ = shutdown_tx.send(true);
 }

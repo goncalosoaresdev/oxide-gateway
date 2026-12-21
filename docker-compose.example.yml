@@ -11,7 +11,7 @@ services:
       OXIDE_GATEWAY_CONFIG: /etc/oxide-gateway/gateway.toml
       OXIDE_LOG_FORMAT: json
     volumes:
-      - ./examples/fcm-gateway.toml:/etc/oxide-gateway/gateway.toml:ro
+      - ./examples/gateway.toml:/etc/oxide-gateway/gateway.toml:ro
     healthcheck:
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
       interval: 10s

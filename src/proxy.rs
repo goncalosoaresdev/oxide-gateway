@@ -114,7 +114,7 @@ pub fn json_error(
         .expect("valid error response")
 }
 
-/// Generates or validates incoming `X-Request-Id` (mirrors Nginx `$fcm_request_id` map).
+/// Generates or validates incoming `X-Request-Id` (mirrors Nginx `$request_id` propagation).
 pub fn resolve_request_id(headers: &HeaderMap, header_name: &HeaderName) -> HeaderValue {
     if let Some(val) = headers.get(header_name) {
         if let Ok(s) = val.to_str() {
