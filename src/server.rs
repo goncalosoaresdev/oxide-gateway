@@ -4,6 +4,7 @@ use crate::config::GatewayConfig;
 use crate::proxy::{
     full_body, proxy_request, resolve_request_id, GatewayCounters, RuntimeSnapshot,
 };
+use crate::tls::build_tls_acceptor;
 use crate::upstream::UpstreamStats;
 use crate::util::CachePadded;
 use anyhow::{Context, Result};
@@ -179,9 +180,17 @@ pub async fn serve_with_listeners(
         None
     };
 
+    let tls_acceptor = server_cfg
+        .tls
+        .as_ref()
+        .map(build_tls_acceptor)
+        .transpose()
+        .context("Failed to initialize TLS acceptor")?;
+
     info!(
         service = %server_cfg.service_name,
         listen = %local_addr,
+        tls = tls_acceptor.is_some(),
         max_connections = server_cfg.max_connections,
         max_body_bytes = server_cfg.max_body_bytes,
         upstreams = snap.config.upstreams.len(),
@@ -259,10 +268,10 @@ pub async fn serve_with_listeners(
         };
 
         let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
         let state_clone = Arc::clone(&state);
         let builder_clone = Arc::clone(&builder);
         let watcher = graceful.watcher();
+        let tls_clone = tls_acceptor.clone();
         let remote_ip_str = remote_addr.ip().to_string();
         let remote_ip_header = HeaderValue::from_str(&remote_ip_str)
             .unwrap_or_else(|_| HeaderValue::from_static("0.0.0.0"));
@@ -272,18 +281,44 @@ pub async fn serve_with_listeners(
             let _permit = permit;
             let _conn_guard = AtomicGuard::enter(&state_clone.active_connections);
             let svc_state = Arc::clone(&state_clone);
+            let is_tls = tls_clone.is_some();
             let svc = service_fn(move |req: Request<Incoming>| {
                 let st = Arc::clone(&svc_state);
                 let ip = Arc::clone(&remote_ip);
                 let ip_hdr = remote_ip_header.clone();
-                async move { Ok::<_, Infallible>(handle_public_request(&st, req, &ip, &ip_hdr).await) }
+                async move {
+                    Ok::<_, Infallible>(handle_public_request(&st, req, &ip, &ip_hdr, is_tls).await)
+                }
             });
 
-            let conn = builder_clone.serve_connection(io, svc);
-            if let Err(err) = watcher.watch(conn).await {
-                let msg = err.to_string();
-                if !msg.contains("connection closed") && !msg.contains("reset by peer") {
-                    warn!(error = %err, "HTTP connection error");
+            if let Some(acceptor) = tls_clone {
+                match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                    Ok(Ok(tls_stream)) => {
+                        let io = TokioIo::new(tls_stream);
+                        let conn = builder_clone.serve_connection(io, svc);
+                        if let Err(err) = watcher.watch(conn).await {
+                            let msg = err.to_string();
+                            if !msg.contains("connection closed") && !msg.contains("reset by peer")
+                            {
+                                warn!(error = %err, "HTTPS connection error");
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(error = %err, "TLS handshake failed");
+                    }
+                    Err(_) => {
+                        warn!("TLS handshake timed out");
+                    }
+                }
+            } else {
+                let io = TokioIo::new(stream);
+                let conn = builder_clone.serve_connection(io, svc);
+                if let Err(err) = watcher.watch(conn).await {
+                    let msg = err.to_string();
+                    if !msg.contains("connection closed") && !msg.contains("reset by peer") {
+                        warn!(error = %err, "HTTP connection error");
+                    }
                 }
             }
         });
@@ -318,6 +353,7 @@ async fn handle_public_request(
     req: Request<Incoming>,
     remote_ip: &str,
     remote_ip_header: &HeaderValue,
+    is_tls: bool,
 ) -> Response<ProxyBody> {
     state
         .counters
@@ -356,6 +392,7 @@ async fn handle_public_request(
         remote_ip,
         remote_ip_header,
         request_id,
+        is_tls,
     )
     .await
 }
@@ -622,6 +659,11 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
         );
         let _ = writeln!(
             out,
+            "oxide_gateway_auth_cache_skipped_cache_control_total{{policy=\"{policy}\"}} {}",
+            st.cache_skipped_cache_control
+        );
+        let _ = writeln!(
+            out,
             "oxide_gateway_auth_jwt_local_hits_total{{policy=\"{policy}\"}} {}",
             st.jwt_local_hits
         );
@@ -694,6 +736,14 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
                 );
             }
         }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP oxide_gateway_request_duration_seconds End-to-end gateway request latency in seconds\n# TYPE oxide_gateway_request_duration_seconds histogram"
+    );
+    for (route_name, latency) in snap.router.route_latencies() {
+        latency.write_prometheus(&mut out, route_name);
     }
 
     Response::builder()

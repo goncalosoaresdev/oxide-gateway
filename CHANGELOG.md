@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Auth Cache-Skip Diagnostics**: added `cache_skipped_cache_control` counter in `/_oxide/stats` & Prometheus `/metrics` plus a one-time actionable warning when an auth upstream returns `Cache-Control: no-cache` (e.g., Laravel/Symfony's default `no-cache, private`), and updated `examples/gateway.toml` with `respect_cache_control = false` guidance.
+- **OxidePHP-Aligned Edge Latency Histograms**: added lock-free `oxide_gateway_request_duration_seconds` Prometheus histograms (by `route` and `status_class`, matching OxidePHP `v0.0.4`'s exact 12 bucket boundaries) for side-by-side Grafana comparison.
+- **Declarative CORS (`[cors]` / `[routes.cors]`)**: answers `OPTIONS` preflights directly at the Rust edge (`204 No Content`, zero auth/PHP hops) and applies CORS headers to all responses including `4xx`/`5xx` gateway errors.
+- **Standalone Rustls TLS Termination (`[server.tls]`)**: pure-Rust TLS with ALPN `h2` + `http/1.1` negotiation and automatic `X-Forwarded-Proto: https`.
 - **Built-in Profile-Guided Optimization (PGO)** (`ENABLE_PGO=1` in `Dockerfile` and `.github/workflows/release.yml`, driven by `oxide-gateway --pgo-train`) for optimal LLVM branch layout on Hyper, Tokio, Moka, and `h2c` hot paths.
 - **Edge Cache Singleflight Stampede Coalescing**: concurrent cold misses for the same GET cache key coalesce into a single upstream OxidePHP call (`X-Gateway-Cache: COALESCED` + `edge_cache_coalesced` metrics).
 

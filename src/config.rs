@@ -11,12 +11,36 @@ use std::str::FromStr;
 pub struct GatewayConfig {
     #[serde(default)]
     pub server: ServerConfig,
+    /// Optional global CORS policy applied to all routes unless overridden per-route
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default)]
     pub auth: BTreeMap<String, AuthPolicyConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TlsConfig {
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CorsConfig {
+    pub allow_origins: Vec<String>,
+    #[serde(default = "default_cors_allow_methods")]
+    pub allow_methods: Vec<String>,
+    #[serde(default = "default_cors_allow_headers")]
+    pub allow_headers: Vec<String>,
+    #[serde(default = "default_cors_expose_headers")]
+    pub expose_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_credentials: bool,
+    #[serde(default = "default_cors_max_age_secs")]
+    pub max_age_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +69,9 @@ pub struct ServerConfig {
     pub expose_healthz: bool,
     #[serde(default)]
     pub expose_stats_on_main: bool,
+    /// Optional pure-Rust Rustls TLS termination (supports ALPN `h2` & `http/1.1`)
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -62,6 +89,7 @@ impl Default for ServerConfig {
             trust_forwarded_headers: true,
             expose_healthz: true,
             expose_stats_on_main: false,
+            tls: None,
         }
     }
 }
@@ -300,6 +328,9 @@ pub struct RouteConfig {
     pub rate_limit: Option<RateLimitConfig>,
     #[serde(default)]
     pub cache: Option<RouteCacheConfig>,
+    /// Optional per-route CORS policy (overrides global `[cors]` if set)
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
     #[serde(default)]
     pub add_request_headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -470,6 +501,35 @@ fn default_edge_cache_max_entries() -> u64 {
 fn default_edge_cache_max_body_bytes() -> usize {
     1024 * 1024
 }
+fn default_cors_allow_methods() -> Vec<String> {
+    vec![
+        "GET".into(),
+        "POST".into(),
+        "PUT".into(),
+        "PATCH".into(),
+        "DELETE".into(),
+        "OPTIONS".into(),
+    ]
+}
+fn default_cors_allow_headers() -> Vec<String> {
+    vec![
+        "Authorization".into(),
+        "Content-Type".into(),
+        "X-Request-Id".into(),
+        "X-Tenant-Id".into(),
+        "X-Workspace-Id".into(),
+    ]
+}
+fn default_cors_expose_headers() -> Vec<String> {
+    vec![
+        "X-Request-Id".into(),
+        "X-Auth-Cache".into(),
+        "X-Gateway-Cache".into(),
+    ]
+}
+fn default_cors_max_age_secs() -> u64 {
+    86400
+}
 
 impl GatewayConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -512,6 +572,15 @@ impl GatewayConfig {
                 self.server.request_id_header
             )
         })?;
+
+        if let Some(tls) = &self.server.tls {
+            if tls.cert_file.trim().is_empty() || tls.key_file.trim().is_empty() {
+                bail!("server.tls requires both non-empty cert_file and key_file");
+            }
+        }
+        if let Some(cors) = &self.cors {
+            validate_cors("global [cors]", cors)?;
+        }
 
         if self.upstreams.is_empty() {
             bail!("Configuration must define at least one upstream under [upstreams.<name>]");
@@ -813,10 +882,27 @@ impl GatewayConfig {
                     })?;
                 }
             }
+            if let Some(cors) = &route.cors {
+                validate_cors(&format!("Route #{idx} [routes.cors]"), cors)?;
+            }
         }
 
         Ok(())
     }
+}
+
+fn validate_cors(scope: &str, cors: &CorsConfig) -> Result<()> {
+    if cors.allow_origins.is_empty() {
+        bail!("{scope}: allow_origins cannot be empty");
+    }
+    let has_wildcard = cors.allow_origins.iter().any(|o| o.trim() == "*");
+    if has_wildcard && cors.allow_credentials {
+        bail!("{scope}: allow_origins = [\"*\"] cannot be combined with allow_credentials = true");
+    }
+    for m in &cors.allow_methods {
+        Method::from_str(m).with_context(|| format!("{scope}: invalid allow_methods '{m}'"))?;
+    }
+    Ok(())
 }
 
 fn expand_env_in_value(val: &mut toml::Value) -> Result<()> {
