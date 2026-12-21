@@ -5,6 +5,7 @@ use crate::cors::CompiledCors;
 use crate::metrics::RouteLatencyMetrics;
 use crate::ratelimit::{RateLimiterRegistry, RouteRateLimiter};
 use crate::upstream::{UpstreamCluster, UpstreamRegistry};
+use crate::util::FxBuildHasher;
 use anyhow::{anyhow, Result};
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
@@ -94,6 +95,9 @@ pub struct CompiledRoute {
     pub latency: Arc<RouteLatencyMetrics>,
     pub strip_prefix: Option<String>,
     pub timeout: Option<Duration>,
+    pub hedge_after: Option<Duration>,
+    pub buffer_response_bytes: Option<usize>,
+    pub compress: bool,
     pub add_request_headers: Vec<(HeaderName, HeaderValue)>,
     pub add_response_headers: Vec<(HeaderName, HeaderValue)>,
     requires_trailing_slash: bool,
@@ -101,14 +105,67 @@ pub struct CompiledRoute {
 }
 
 #[derive(Default)]
-struct PrefixNode {
+struct BuildPrefixNode {
     routes: Vec<CompiledRoute>,
-    children: HashMap<Box<str>, PrefixNode>,
+    children: HashMap<Box<str>, BuildPrefixNode>,
 }
 
-/// O(1) exact-match + O(path-depth) segment Radix Trie router.
+impl BuildPrefixNode {
+    fn freeze(self) -> PrefixNode {
+        let mut entries: Vec<(Box<str>, PrefixNode)> = self
+            .children
+            .into_iter()
+            .map(|(k, v)| (k, v.freeze()))
+            .collect();
+        let children = if entries.len() <= 12 {
+            // Sort by length then bytes for predictable cache-friendly linear scan (zero hashing)
+            entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            PrefixChildren::Small(entries.into_boxed_slice())
+        } else {
+            let mut map = HashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
+            for (k, v) in entries {
+                map.insert(k, v);
+            }
+            PrefixChildren::Large(map)
+        };
+        PrefixNode {
+            routes: self.routes.into_boxed_slice(),
+            children,
+        }
+    }
+}
+
+enum PrefixChildren {
+    Small(Box<[(Box<str>, PrefixNode)]>),
+    Large(HashMap<Box<str>, PrefixNode, FxBuildHasher>),
+}
+
+impl PrefixChildren {
+    #[inline]
+    fn get(&self, seg: &str) -> Option<&PrefixNode> {
+        match self {
+            PrefixChildren::Small(slice) => {
+                let len = seg.len();
+                for (k, node) in slice.iter() {
+                    if k.len() == len && k.as_ref() == seg {
+                        return Some(node);
+                    }
+                }
+                None
+            }
+            PrefixChildren::Large(map) => map.get(seg),
+        }
+    }
+}
+
+struct PrefixNode {
+    routes: Box<[CompiledRoute]>,
+    children: PrefixChildren,
+}
+
+/// O(1) exact-match + O(path-depth) cache-friendly segment Radix Trie router (zero SipHash).
 pub struct Router {
-    exact_routes: HashMap<Box<str>, Vec<CompiledRoute>>,
+    exact_routes: HashMap<Box<str>, Vec<CompiledRoute>, FxBuildHasher>,
     prefix_root: PrefixNode,
     route_latencies: Vec<(String, Arc<RouteLatencyMetrics>)>,
 }
@@ -122,8 +179,9 @@ impl Router {
         edge_caches: &EdgeCacheRegistry,
         global_cors: Option<&Arc<CompiledCors>>,
     ) -> Result<Self> {
-        let mut exact_routes: HashMap<Box<str>, Vec<CompiledRoute>> = HashMap::new();
-        let mut prefix_root = PrefixNode::default();
+        let mut exact_routes: HashMap<Box<str>, Vec<CompiledRoute>, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        let mut prefix_root = BuildPrefixNode::default();
         let mut route_latencies = Vec::with_capacity(routes.len());
 
         for (index, cfg) in routes.iter().enumerate() {
@@ -168,6 +226,13 @@ impl Router {
                 .map(|(k, v)| Ok((HeaderName::from_str(k)?, HeaderValue::from_str(v)?)))
                 .collect::<Result<Vec<_>>>()?;
 
+            let hedge_after = match cfg.hedge_after_ms {
+                Some(0) => None,
+                Some(ms) => Some(Duration::from_millis(ms)),
+                None => upstream.hedge_after,
+            };
+            let buffer_response_bytes = cfg.buffer_response_bytes.filter(|&b| b > 0);
+
             if let Some(exact) = &cfg.exact {
                 let route_name = cfg.name.clone().unwrap_or_else(|| format!("exact:{exact}"));
                 route_latencies.push((route_name.clone(), Arc::clone(&latency)));
@@ -183,6 +248,9 @@ impl Router {
                     latency,
                     strip_prefix: cfg.strip_prefix.clone(),
                     timeout: cfg.timeout_ms.map(Duration::from_millis),
+                    hedge_after,
+                    buffer_response_bytes,
+                    compress: cfg.compress,
                     add_request_headers,
                     add_response_headers,
                     requires_trailing_slash: false,
@@ -210,6 +278,9 @@ impl Router {
                     latency,
                     strip_prefix: cfg.strip_prefix.clone(),
                     timeout: cfg.timeout_ms.map(Duration::from_millis),
+                    hedge_after,
+                    buffer_response_bytes,
+                    compress: cfg.compress,
                     add_request_headers,
                     add_response_headers,
                     requires_trailing_slash,
@@ -232,7 +303,7 @@ impl Router {
 
         Ok(Self {
             exact_routes,
-            prefix_root,
+            prefix_root: prefix_root.freeze(),
             route_latencies,
         })
     }
@@ -244,10 +315,12 @@ impl Router {
     #[inline]
     pub fn match_request(&self, method: &Method, path: &str) -> Option<&CompiledRoute> {
         // 1. O(1) exact match lookup (highest precedence, matching Nginx `location =`)
-        if let Some(candidates) = self.exact_routes.get(path) {
-            for route in candidates {
-                if route.methods.matches(method) {
-                    return Some(route);
+        if !self.exact_routes.is_empty() {
+            if let Some(candidates) = self.exact_routes.get(path) {
+                for route in candidates {
+                    if route.methods.matches(method) {
+                        return Some(route);
+                    }
                 }
             }
         }

@@ -3,14 +3,20 @@ use crate::config::{AuthPolicyConfig, HmacSignatureConfig, JwtMode};
 use crate::jwt::{CompiledJwtVerifier, JwtError, JwtVerified};
 use crate::redis_cache::{CompiledRedisAuth, RedisLookupResult};
 use crate::upstream::{UpstreamCluster, UpstreamRegistry};
+use crate::util::{
+    u64_to_header_value, IdentityBuildHasher, ShardedCounter, X_AUTH_CACHE, X_OXIDE_DEADLINE_MS,
+    X_OXIDE_LOAD,
+};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
+use hyper::body::Body as _;
 use moka::future::Cache;
 use moka::Expiry;
+use parking_lot::RwLock;
 use serde::Serialize;
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,19 +29,23 @@ use tracing::{debug, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VerifiedAuthContext {
     pub inject_headers: Vec<(HeaderName, HeaderValue)>,
     pub expose_headers: Vec<(HeaderName, HeaderValue)>,
     pub ttl: Duration,
     /// Pre-baked outcome for Tier 1 Moka RAM hits (zero `Vec` allocations when HMAC is off)
     pub prebaked_cached: Option<Arc<AuthOutcome>>,
+    /// Per-second cached HMAC-signed outcome (reuses identical signature within the same Unix second)
+    hmac_cached: RwLock<Option<(u64, Arc<AuthOutcome>)>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthOutcome {
     pub inject_headers: Vec<(HeaderName, HeaderValue)>,
     pub expose_headers: Vec<(HeaderName, HeaderValue)>,
+    /// Anti-spoofing headers that are NOT overwritten by `inject_headers` and still must be removed
+    pub remaining_strip_headers: Vec<HeaderName>,
     pub from_gateway_cache: bool,
 }
 
@@ -117,9 +127,9 @@ pub struct CompiledAuthPolicy {
     pub jwt: Option<Arc<CompiledJwtVerifier>>,
     pub redis: Option<Arc<CompiledRedisAuth>>,
     pub passthrough_error_body: bool,
-    cache: Option<Cache<[u8; 32], Arc<VerifiedAuthContext>>>,
-    total_checks: AtomicU64,
-    cache_hits: AtomicU64,
+    cache: Option<Cache<[u8; 32], Arc<VerifiedAuthContext>, IdentityBuildHasher>>,
+    total_checks: ShardedCounter,
+    cache_hits: ShardedCounter,
     coalesced_hits: AtomicU64,
     cache_skipped_cache_control: AtomicU64,
     warned_cache_control_skip: AtomicBool,
@@ -222,7 +232,7 @@ impl CompiledAuthPolicy {
                 Cache::builder()
                     .max_capacity(cfg.cache_max_entries.max(100))
                     .expire_after(AuthEntryExpiry)
-                    .build(),
+                    .build_with_hasher(IdentityBuildHasher),
             )
         } else {
             None
@@ -249,8 +259,8 @@ impl CompiledAuthPolicy {
             redis,
             passthrough_error_body: cfg.passthrough_error_body,
             cache,
-            total_checks: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
+            total_checks: ShardedCounter::new(),
+            cache_hits: ShardedCounter::new(),
             coalesced_hits: AtomicU64::new(0),
             cache_skipped_cache_control: AtomicU64::new(0),
             warned_cache_control_skip: AtomicBool::new(false),
@@ -306,8 +316,8 @@ impl CompiledAuthPolicy {
             };
 
         AuthPolicyStats {
-            total_checks: self.total_checks.load(Ordering::Relaxed),
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            total_checks: self.total_checks.load(),
+            cache_hits: self.cache_hits.load(),
             coalesced_hits: self.coalesced_hits.load(Ordering::Relaxed),
             cache_skipped_cache_control: self.cache_skipped_cache_control.load(Ordering::Relaxed),
             jwt_local_hits: self.jwt_local_hits.load(Ordering::Relaxed),
@@ -324,8 +334,37 @@ impl CompiledAuthPolicy {
     }
 
     /// Computes a BLAKE3 hash of the policy name and normalized cache key headers.
-    /// Raw bearer tokens are never stored in memory keys or logs.
+    /// Uses a stack buffer + single-chunk `blake3::hash` fast path (avoiding the 1.9 KiB
+    /// `blake3::Hasher` state init on the common path). Raw tokens are never stored.
     fn compute_cache_key(&self, req_headers: &HeaderMap) -> [u8; 32] {
+        let mut stack = [0u8; 1024];
+        let mut pos = 0usize;
+        let mut overflow = false;
+
+        let mut push_slice = |s: &[u8]| {
+            if !overflow && pos + s.len() <= stack.len() {
+                stack[pos..pos + s.len()].copy_from_slice(s);
+                pos += s.len();
+            } else {
+                overflow = true;
+            }
+        };
+
+        push_slice(self.name.as_bytes());
+        push_slice(&[0u8]);
+        for h in &self.cache_key_headers {
+            push_slice(h.as_str().as_bytes());
+            push_slice(b":");
+            if let Some(val) = req_headers.get(h) {
+                push_slice(val.as_bytes());
+            }
+            push_slice(&[0u8]);
+        }
+
+        if !overflow {
+            return *blake3::hash(&stack[..pos]).as_bytes();
+        }
+
         let mut hasher = blake3::Hasher::new();
         hasher.update(self.name.as_bytes());
         hasher.update(&[0u8]);
@@ -348,93 +387,135 @@ impl CompiledAuthPolicy {
         request_id_header: &HeaderName,
         upstreams: &UpstreamRegistry,
     ) -> AuthDecision {
-        self.total_checks.fetch_add(1, Ordering::Relaxed);
+        self.total_checks.inc();
 
         if let Some(cache) = &self.cache {
             let key = self.compute_cache_key(req_headers);
 
             // Tier 1 Fast Path: warm in-memory Moka hit (< 50µs, zero external I/O)
             if let Some(cached) = cache.get(&key).await {
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.cache_hits.inc();
                 return AuthDecision::Allow(self.build_cached_outcome(&cached));
             }
 
-            // Singleflight coalescing: concurrent misses with identical key share 1 resolution
-            let did_fetch = AtomicBool::new(false);
-            let res = cache
-                .try_get_with(key, async {
-                    did_fetch.store(true, Ordering::Relaxed);
-                    match self
-                        .resolve_tiered(
-                            req_headers,
-                            original_uri,
-                            request_id,
-                            request_id_header,
-                            upstreams,
-                        )
-                        .await
-                    {
-                        Ok((mut ctx, cacheable)) => {
-                            if cacheable && !ctx.ttl.is_zero() {
-                                if self.hmac.is_none() {
-                                    ctx.prebaked_cached = Some(self.build_cached_outcome(&ctx));
-                                }
-                                Ok(Arc::new(ctx))
-                            } else {
-                                Err(AuthFetchError::Uncacheable(ctx))
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                })
-                .await;
-
-            match res {
-                Ok(entry) => {
-                    if did_fetch.load(Ordering::Relaxed) {
-                        AuthDecision::Allow(self.build_fresh_outcome(&entry))
-                    } else {
-                        self.coalesced_hits.fetch_add(1, Ordering::Relaxed);
-                        AuthDecision::Allow(self.build_cached_outcome(&entry))
-                    }
-                }
-                Err(arc_err) => match arc_err.as_ref() {
-                    AuthFetchError::Uncacheable(ctx) => {
-                        AuthDecision::Allow(self.build_fresh_outcome(ctx))
-                    }
-                    AuthFetchError::Denied(denied) => {
-                        self.denied.fetch_add(1, Ordering::Relaxed);
-                        AuthDecision::Deny(denied.clone())
-                    }
-                    AuthFetchError::Upstream(msg) => {
-                        self.errors.fetch_add(1, Ordering::Relaxed);
-                        AuthDecision::UpstreamError(msg.clone())
-                    }
-                },
-            }
+            // Box cold miss path so the hot verify() future stays compact on RAM hits
+            Box::pin(self.verify_cache_miss(
+                cache,
+                key,
+                req_headers,
+                original_uri,
+                request_id,
+                request_id_header,
+                upstreams,
+            ))
+            .await
         } else {
-            match self
-                .resolve_tiered(
-                    req_headers,
-                    original_uri,
-                    request_id,
-                    request_id_header,
-                    upstreams,
-                )
-                .await
-            {
-                Ok((ctx, _)) => AuthDecision::Allow(self.build_fresh_outcome(&ctx)),
-                Err(AuthFetchError::Uncacheable(ctx)) => {
-                    AuthDecision::Allow(self.build_fresh_outcome(&ctx))
+            Box::pin(self.verify_uncached(
+                req_headers,
+                original_uri,
+                request_id,
+                request_id_header,
+                upstreams,
+            ))
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_cache_miss(
+        &self,
+        cache: &Cache<[u8; 32], Arc<VerifiedAuthContext>, IdentityBuildHasher>,
+        key: [u8; 32],
+        req_headers: &HeaderMap,
+        original_uri: &str,
+        request_id: &HeaderValue,
+        request_id_header: &HeaderName,
+        upstreams: &UpstreamRegistry,
+    ) -> AuthDecision {
+        // Singleflight coalescing: concurrent misses with identical key share 1 resolution
+        let did_fetch = AtomicBool::new(false);
+        let res = cache
+            .try_get_with(key, async {
+                did_fetch.store(true, Ordering::Relaxed);
+                match self
+                    .resolve_tiered(
+                        req_headers,
+                        original_uri,
+                        request_id,
+                        request_id_header,
+                        upstreams,
+                    )
+                    .await
+                {
+                    Ok((mut ctx, cacheable)) => {
+                        if cacheable && !ctx.ttl.is_zero() {
+                            if self.hmac.is_none() {
+                                ctx.prebaked_cached = Some(self.build_cached_outcome(&ctx));
+                            }
+                            Ok(Arc::new(ctx))
+                        } else {
+                            Err(AuthFetchError::Uncacheable(ctx))
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(AuthFetchError::Denied(denied)) => {
+            })
+            .await;
+
+        match res {
+            Ok(entry) => {
+                if did_fetch.load(Ordering::Relaxed) {
+                    AuthDecision::Allow(self.build_fresh_outcome(&entry))
+                } else {
+                    self.coalesced_hits.fetch_add(1, Ordering::Relaxed);
+                    AuthDecision::Allow(self.build_cached_outcome(&entry))
+                }
+            }
+            Err(arc_err) => match arc_err.as_ref() {
+                AuthFetchError::Uncacheable(ctx) => {
+                    AuthDecision::Allow(self.build_fresh_outcome(ctx))
+                }
+                AuthFetchError::Denied(denied) => {
                     self.denied.fetch_add(1, Ordering::Relaxed);
-                    AuthDecision::Deny(denied)
+                    AuthDecision::Deny(denied.clone())
                 }
-                Err(AuthFetchError::Upstream(msg)) => {
+                AuthFetchError::Upstream(msg) => {
                     self.errors.fetch_add(1, Ordering::Relaxed);
-                    AuthDecision::UpstreamError(msg)
+                    AuthDecision::UpstreamError(msg.clone())
                 }
+            },
+        }
+    }
+
+    async fn verify_uncached(
+        &self,
+        req_headers: &HeaderMap,
+        original_uri: &str,
+        request_id: &HeaderValue,
+        request_id_header: &HeaderName,
+        upstreams: &UpstreamRegistry,
+    ) -> AuthDecision {
+        match self
+            .resolve_tiered(
+                req_headers,
+                original_uri,
+                request_id,
+                request_id_header,
+                upstreams,
+            )
+            .await
+        {
+            Ok((ctx, _)) => AuthDecision::Allow(self.build_fresh_outcome(&ctx)),
+            Err(AuthFetchError::Uncacheable(ctx)) => {
+                AuthDecision::Allow(self.build_fresh_outcome(&ctx))
+            }
+            Err(AuthFetchError::Denied(denied)) => {
+                self.denied.fetch_add(1, Ordering::Relaxed);
+                AuthDecision::Deny(denied)
+            }
+            Err(AuthFetchError::Upstream(msg)) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                AuthDecision::UpstreamError(msg)
             }
         }
     }
@@ -459,16 +540,14 @@ impl CompiledAuthPolicy {
                     if jwt.mode == JwtMode::Standalone {
                         self.jwt_local_hits.fetch_add(1, Ordering::Relaxed);
                         let ttl = clamp_ttl(self.cache_ttl, v.remaining_ttl);
-                        let expose_headers = vec![(
-                            HeaderName::from_static("x-auth-cache"),
-                            jwt.cache_header_value.clone(),
-                        )];
+                        let expose_headers = vec![(X_AUTH_CACHE, jwt.cache_header_value.clone())];
                         return Ok((
                             VerifiedAuthContext {
                                 inject_headers: v.headers,
                                 expose_headers,
                                 ttl,
                                 prebaked_cached: None,
+                                hmac_cached: RwLock::new(None),
                             },
                             !ttl.is_zero(),
                         ));
@@ -515,16 +594,14 @@ impl CompiledAuthPolicy {
                         .unwrap_or_default();
                     merge_headers(&mut inject, hit.inject_headers);
                     let ttl = clamp_ttl(self.cache_ttl, jwt_rem_ttl);
-                    let expose_headers = vec![(
-                        HeaderName::from_static("x-auth-cache"),
-                        redis.cache_header_value.clone(),
-                    )];
+                    let expose_headers = vec![(X_AUTH_CACHE, redis.cache_header_value.clone())];
                     return Ok((
                         VerifiedAuthContext {
                             inject_headers: inject,
                             expose_headers,
                             ttl,
                             prebaked_cached: None,
+                            hmac_cached: RwLock::new(None),
                         },
                         !ttl.is_zero(),
                     ));
@@ -609,12 +686,22 @@ impl CompiledAuthPolicy {
         Ok((ctx, cacheable))
     }
 
+    fn compute_remaining_strip(&self, inject: &[(HeaderName, HeaderValue)]) -> Vec<HeaderName> {
+        self.strip_request_headers
+            .iter()
+            .filter(|h| !inject.iter().any(|(k, _)| k == *h))
+            .cloned()
+            .collect()
+    }
+
     fn build_fresh_outcome(&self, ctx: &VerifiedAuthContext) -> Arc<AuthOutcome> {
         let mut inject = ctx.inject_headers.clone();
-        self.append_static_and_hmac(&mut inject);
+        self.append_static_and_hmac(&mut inject, None);
+        let remaining_strip_headers = self.compute_remaining_strip(&inject);
         Arc::new(AuthOutcome {
             inject_headers: inject,
             expose_headers: ctx.expose_headers.clone(),
+            remaining_strip_headers,
             from_gateway_cache: false,
         })
     }
@@ -623,13 +710,47 @@ impl CompiledAuthPolicy {
         if let Some(prebaked) = &ctx.prebaked_cached {
             return Arc::clone(prebaked);
         }
+        if self.hmac.is_some() {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if let Some((cached_sec, outcome)) = ctx.hmac_cached.read().as_ref() {
+                if *cached_sec == now_secs {
+                    return Arc::clone(outcome);
+                }
+            }
+            let mut inject = ctx.inject_headers.clone();
+            self.append_static_and_hmac(&mut inject, Some(now_secs));
+            let remaining_strip_headers = self.compute_remaining_strip(&inject);
+            let expose = ctx
+                .expose_headers
+                .iter()
+                .map(|(k, v)| {
+                    if *k == X_AUTH_CACHE {
+                        (k.clone(), self.gateway_cache_hit_value.clone())
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            let outcome = Arc::new(AuthOutcome {
+                inject_headers: inject,
+                expose_headers: expose,
+                remaining_strip_headers,
+                from_gateway_cache: true,
+            });
+            *ctx.hmac_cached.write() = Some((now_secs, Arc::clone(&outcome)));
+            return outcome;
+        }
         let mut inject = ctx.inject_headers.clone();
-        self.append_static_and_hmac(&mut inject);
+        self.append_static_and_hmac(&mut inject, None);
+        let remaining_strip_headers = self.compute_remaining_strip(&inject);
         let expose = ctx
             .expose_headers
             .iter()
             .map(|(k, v)| {
-                if k.as_str().eq_ignore_ascii_case("x-auth-cache") {
+                if *k == X_AUTH_CACHE {
                     (k.clone(), self.gateway_cache_hit_value.clone())
                 } else {
                     (k.clone(), v.clone())
@@ -639,23 +760,30 @@ impl CompiledAuthPolicy {
         Arc::new(AuthOutcome {
             inject_headers: inject,
             expose_headers: expose,
+            remaining_strip_headers,
             from_gateway_cache: true,
         })
     }
 
-    fn append_static_and_hmac(&self, inject: &mut Vec<(HeaderName, HeaderValue)>) {
+    fn append_static_and_hmac(
+        &self,
+        inject: &mut Vec<(HeaderName, HeaderValue)>,
+        now_secs_override: Option<u64>,
+    ) {
         for (k, v) in &self.static_inject_headers {
             inject.push((k.clone(), v.clone()));
         }
         if let Some(hmac_cfg) = &self.hmac {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .to_string();
+            let now_secs = now_secs_override.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            });
+            let ts_val = u64_to_header_value(now_secs);
             let mut mac =
                 HmacSha256::new_from_slice(&hmac_cfg.secret).expect("HMAC accepts any key size");
-            mac.update(ts.as_bytes());
+            mac.update(ts_val.as_bytes());
             for name in &hmac_cfg.signed_headers {
                 mac.update(b"\n");
                 mac.update(name.as_str().as_bytes());
@@ -665,11 +793,14 @@ impl CompiledAuthPolicy {
                 }
             }
             let sig_bytes = mac.finalize().into_bytes();
-            let sig_hex = to_hex(&sig_bytes);
-            if let Ok(ts_val) = HeaderValue::from_str(&ts) {
-                inject.push((hmac_cfg.timestamp_header.clone(), ts_val));
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut sig_hex = [0u8; 64];
+            for (i, &b) in sig_bytes.iter().enumerate() {
+                sig_hex[i * 2] = HEX[(b >> 4) as usize];
+                sig_hex[i * 2 + 1] = HEX[(b & 0x0f) as usize];
             }
-            if let Ok(sig_val) = HeaderValue::from_str(&sig_hex) {
+            inject.push((hmac_cfg.timestamp_header.clone(), ts_val));
+            if let Ok(sig_val) = HeaderValue::from_bytes(&sig_hex) {
                 inject.push((hmac_cfg.header.clone(), sig_val));
             }
         }
@@ -706,6 +837,10 @@ impl CompiledAuthPolicy {
                 .method(self.method.clone())
                 .uri(&uri)
                 .header(request_id_header, request_id)
+                .header(
+                    &X_OXIDE_DEADLINE_MS,
+                    u64_to_header_value((self.timeout.as_millis() as u64).max(1)),
+                )
                 .header(header::CONTENT_LENGTH, "0");
 
             for h in &self.forward_headers {
@@ -723,43 +858,49 @@ impl CompiledAuthPolicy {
                 AuthFetchError::Upstream(format!("Failed to build auth request: {e}"))
             })?;
 
-            let resp = match tokio::time::timeout(self.timeout, cluster.pick_client().request(req))
-                .await
-            {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => {
-                    node.record_error(&cluster.circuit_breaker);
-                    warn!(
-                        policy = %self.name,
-                        upstream = %node.url,
-                        attempt,
-                        error = %e,
-                        "Auth subrequest transport error"
-                    );
-                    excluded = Some(node_idx);
-                    if attempt + 1 < max_attempts {
-                        continue;
+            let resp =
+                match tokio::time::timeout(self.timeout, cluster.send_request(&node, req)).await {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(e)) => {
+                        node.record_error(&cluster.circuit_breaker);
+                        warn!(
+                            policy = %self.name,
+                            upstream = %node.url,
+                            attempt,
+                            error = %e,
+                            "Auth subrequest transport error"
+                        );
+                        excluded = Some(node_idx);
+                        if attempt + 1 < max_attempts {
+                            continue;
+                        }
+                        return Err(AuthFetchError::Upstream(format!(
+                            "Auth upstream request failed: {e}"
+                        )));
                     }
-                    return Err(AuthFetchError::Upstream(format!(
-                        "Auth upstream request failed: {e}"
-                    )));
-                }
-                Err(_) => {
-                    node.record_error(&cluster.circuit_breaker);
-                    warn!(
-                        policy = %self.name,
-                        upstream = %node.url,
-                        timeout_ms = self.timeout.as_millis() as u64,
-                        "Auth subrequest timed out"
-                    );
-                    excluded = Some(node_idx);
-                    if attempt + 1 < max_attempts {
-                        continue;
+                    Err(_) => {
+                        node.record_error(&cluster.circuit_breaker);
+                        warn!(
+                            policy = %self.name,
+                            upstream = %node.url,
+                            timeout_ms = self.timeout.as_millis() as u64,
+                            "Auth subrequest timed out"
+                        );
+                        excluded = Some(node_idx);
+                        if attempt + 1 < max_attempts {
+                            continue;
+                        }
+                        return Err(AuthFetchError::Upstream("Auth upstream timed out".into()));
                     }
-                    return Err(AuthFetchError::Upstream("Auth upstream timed out".into()));
-                }
-            };
+                };
 
+            if let Some(load) = resp
+                .headers()
+                .get(&X_OXIDE_LOAD)
+                .and_then(|v| v.to_str().ok())
+            {
+                node.apply_inband_load_header(load);
+            }
             let status = resp.status();
             let resp_headers = resp.headers().clone();
 
@@ -772,6 +913,15 @@ impl CompiledAuthPolicy {
             if status.is_success() {
                 node.record_success(started.elapsed());
                 let (cacheable, ttl) = self.compute_ttl(&resp_headers);
+
+                // Drain remaining body frames so Hyper reuses the keep-alive / h2c stream
+                if !resp.body().is_end_stream() {
+                    let mut body = resp.into_body();
+                    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                        while let Some(Ok(_)) = body.frame().await {}
+                    })
+                    .await;
+                }
 
                 let mut inject_headers = Vec::with_capacity(self.copy_response_headers.len());
                 for (src, dst) in &self.copy_response_headers {
@@ -799,6 +949,7 @@ impl CompiledAuthPolicy {
                         expose_headers,
                         ttl,
                         prebaked_cached: None,
+                        hmac_cached: RwLock::new(None),
                     },
                     cacheable,
                 ));
@@ -943,16 +1094,6 @@ fn default_auth_error_body(status: StatusCode) -> Bytes {
     } else {
         Bytes::from_static(br#"{"error":"forbidden"}"#)
     }
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn decode_hex_32(s: &str) -> Option<[u8; 32]> {

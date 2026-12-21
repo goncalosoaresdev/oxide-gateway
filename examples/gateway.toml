@@ -14,6 +14,8 @@ request_timeout_secs = 30
 drain_timeout_secs = 25
 request_id_header = "X-Request-Id"
 trust_forwarded_headers = true
+thread_per_core = true             # Shared-nothing current_thread Tokio per vCPU + worker-local pools
+propagate_deadline = true          # Inject X-Oxide-Deadline-Ms budget for OxidePHP query/PHP timeouts
 
 # Optional standalone TLS termination (pure-Rust Rustls with ALPN h2 + http/1.1)
 # [server.tls]
@@ -46,10 +48,14 @@ open_duration_secs = 15
 
 [upstreams.catalog_service]
 servers = ["http://catalog-service:8000"]
+# Sidecar / co-located Unix Domain Socket alternative (bypasses TCP/IP loopback):
+# servers = ["unix:///run/oxide/catalog.sock"]
 protocol = "h2c"
 h2c_connections = 2
 h2c_stream_window_kb = 1024
 h2c_conn_window_kb = 4096
+prewarm_h2c = true
+# hedge_after_ms = 25                   # Speculatively hedge slow GETs across multi-node clusters
 # dns_refresh_secs = 15                 # Enable dynamic multi-A-record ECS/K8s service discovery
 # overload_in_flight_per_worker = 16.0  # Shed load with 503 Retry-After when PHP workers saturate
 connect_timeout_ms = 2000
@@ -200,9 +206,14 @@ name = "catalog-api"
 prefix = "/api/v1/catalog"
 upstream = "catalog_service"
 auth = "internal_verify"
-# Optional edge GET response cache (zstd/gzip + ETag 304, tenant-partitioned)
+# Optional slow-client response buffering shield + edge compression for non-cached proxied routes:
+# buffer_response_bytes = 524288        # Drain responses <= 512 KiB fast to free PHP workers immediately
+# compress = true                       # Offload zstd/gzip compression from OxidePHP to Rust edge
+# Optional edge GET response cache (zstd/gzip + ETag 304 + SWR/SIE, tenant-partitioned)
 # [routes.cache]
 # ttl_secs = 15
+# stale_while_revalidate_secs = 60
+# stale_if_error_secs = 300
 # cache_authenticated = true
 # vary_headers = ["X-Tenant-Id"]
 # compress = true

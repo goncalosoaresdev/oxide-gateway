@@ -1,7 +1,10 @@
+use crate::util::{worker_stripe_id, CachePadded};
 use http::StatusCode;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+const HIST_SHARDS: usize = 4;
 
 /// Matches OxidePHP v0.0.4's `oxide_request_duration_seconds` buckets identically so Grafana
 /// can compare gateway edge latency and PHP worker latency side-by-side.
@@ -25,11 +28,26 @@ pub const LATENCY_BUCKET_BOUNDS_NANOS: [u64; 12] = [
 
 pub const STATUS_CLASS_LABELS: [&str; 4] = ["2xx", "3xx", "4xx", "5xx"];
 
-/// Lock-free fixed-bucket Prometheus latency histogram (zero allocations on observe).
-pub struct RequestLatencyHistogram {
+struct HistogramShard {
     buckets: [AtomicU64; 12],
     count: AtomicU64,
     sum_nanos: AtomicU64,
+}
+
+impl HistogramShard {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free sharded fixed-bucket Prometheus latency histogram (zero allocations on observe,
+/// cache-line-padded shards to eliminate cross-core contention).
+pub struct RequestLatencyHistogram {
+    shards: [CachePadded<HistogramShard>; HIST_SHARDS],
 }
 
 impl Default for RequestLatencyHistogram {
@@ -41,9 +59,7 @@ impl Default for RequestLatencyHistogram {
 impl RequestLatencyHistogram {
     pub fn new() -> Self {
         Self {
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            count: AtomicU64::new(0),
-            sum_nanos: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| CachePadded::new(HistogramShard::new())),
         }
     }
 
@@ -53,31 +69,46 @@ impl RequestLatencyHistogram {
             .as_secs()
             .saturating_mul(1_000_000_000)
             .saturating_add(duration.subsec_nanos() as u64);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+        let shard = &self.shards[worker_stripe_id() & (HIST_SHARDS - 1)];
+        shard.count.fetch_add(1, Ordering::Relaxed);
+        shard.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
         for (idx, &bound) in LATENCY_BUCKET_BOUNDS_NANOS.iter().enumerate() {
             if nanos <= bound {
-                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+                shard.buckets[idx].fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
     }
 
     pub fn snapshot(&self) -> ([u64; 12], u64, f64) {
+        let mut bucket_sums = [0u64; 12];
+        let mut total_count = 0u64;
+        let mut total_nanos = 0u64;
+        for shard in &self.shards {
+            total_count = total_count.saturating_add(shard.count.load(Ordering::Relaxed));
+            total_nanos = total_nanos.saturating_add(shard.sum_nanos.load(Ordering::Relaxed));
+            for (i, b) in shard.buckets.iter().enumerate() {
+                bucket_sums[i] = bucket_sums[i].saturating_add(b.load(Ordering::Relaxed));
+            }
+        }
         let mut cumulative = [0u64; 12];
         let mut running = 0u64;
-        for (i, bucket) in self.buckets.iter().enumerate() {
-            running = running.saturating_add(bucket.load(Ordering::Relaxed));
+        for (i, &val) in bucket_sums.iter().enumerate() {
+            running = running.saturating_add(val);
             cumulative[i] = running;
         }
-        let total = self.count.load(Ordering::Relaxed).max(running);
-        let sum_secs = (self.sum_nanos.load(Ordering::Relaxed) as f64) / 1_000_000_000.0;
+        let total = total_count.max(running);
+        let sum_secs = (total_nanos as f64) / 1_000_000_000.0;
         (cumulative, total, sum_secs)
     }
 
     #[inline]
     pub fn total_count(&self) -> u64 {
-        self.count.load(Ordering::Relaxed)
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total = total.saturating_add(shard.count.load(Ordering::Relaxed));
+        }
+        total
     }
 }
 

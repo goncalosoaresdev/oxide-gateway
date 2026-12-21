@@ -42,9 +42,11 @@ jobs:
           - arch: amd64
             runner: ubuntu-latest
             platform: linux/amd64
+            target_flags: "-C target-cpu=x86-64-v2"
           - arch: arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
+            target_flags: "-C target-feature=+lse"
     steps:
       - uses: actions/checkout@v7
 
@@ -69,6 +71,7 @@ jobs:
             ENABLE_PGO=1
             CARGO_LTO=fat
             CARGO_CGU=1
+            CARGO_TARGET_FLAGS=${{ matrix.target_flags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
