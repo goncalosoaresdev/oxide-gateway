@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a bug, proxy issue, auth cache problem, or crash
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please use private reporting in [SECURITY.md](../../blob/main/SECURITY.md) instead of a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: upstream_protocol
+    attributes:
+      label: Upstream Protocol
+      options:
+        - "h2c (OxidePHP HTTP/2)"
+        - "http1 (HTTP/1.1)"
+        - "Mixed (h2c + http1)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant gateway.toml Snippet
+      render: toml
+      description: Paste relevant `[upstreams]`, `[auth]`, or `[[routes]]` sections (redact any secrets).
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Minimal curl command or scenario to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs & /_oxide/stats Output
+      render: shell
+      description: Paste container logs or `/_oxide/stats` JSON (redact any tokens/secrets).

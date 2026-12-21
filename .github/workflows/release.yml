@@ -1,0 +1,150 @@
+name: Release & Publish Images (GHCR)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.set.outputs.release_tag }}
+      image_name: ${{ steps.set.outputs.image_name }}
+    steps:
+      - id: set
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+          IMAGE_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_name=${REGISTRY}/${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+
+  build-arch:
+    name: Build (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CARGO_LTO=fat
+            CARGO_CGU=1
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Oxide Gateway — High-performance Rust API Gateway for OxidePHP microservices
+          outputs: type=image,name=${{ needs.prepare.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-${{ matrix.arch }},mode=max,compression=zstd
+
+      - name: Save image digest artifact
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  merge-manifests:
+    name: Publish multi-arch manifest
+    needs: [prepare, build-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        working-directory: /tmp/digests
+        run: |
+          IMAGE="${{ needs.prepare.outputs.image_name }}"
+          REL_TAG="${{ needs.prepare.outputs.release_tag }}"
+
+          TAGS=(-t "${IMAGE}:latest")
+          if [ -n "${REL_TAG}" ]; then
+            TAGS+=(-t "${IMAGE}:${REL_TAG}")
+          fi
+
+          DIGEST_REFS=()
+          for f in *; do
+            DIGEST_REFS+=("${IMAGE}@sha256:${f}")
+          done
+
+          docker buildx imagetools create "${TAGS[@]}" "${DIGEST_REFS[@]}"
+
+  github-release:
+    name: Create GitHub Release
+    needs: [prepare, merge-manifests]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.prepare.outputs.release_tag }}"
+          IMAGE="${{ needs.prepare.outputs.image_name }}"
+          gh release create "${TAG}" \
+            --title "${TAG}" \
+            --generate-notes \
+            --notes "### Published Multi-Arch Container Image (\`linux/amd64\`, \`linux/arm64\`)
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${TAG}
+          docker pull ${IMAGE}:latest
+          \`\`\`"
