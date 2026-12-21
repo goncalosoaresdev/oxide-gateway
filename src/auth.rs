@@ -2,7 +2,7 @@ use crate::config::{AuthPolicyConfig, HmacSignatureConfig};
 use crate::upstream::{UpstreamCluster, UpstreamRegistry};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
