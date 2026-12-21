@@ -3,11 +3,13 @@
 ARG DEBIAN_SUITE=bookworm
 ARG CARGO_LTO=fat
 ARG CARGO_CGU=1
+ARG ENABLE_PGO=0
 
-# Stage 1: Build Oxide Gateway binary with cached dependency layer
+# Stage 1: Build Oxide Gateway binary with cached dependency layer (+ optional PGO)
 FROM rust:1-${DEBIAN_SUITE} AS builder
 ARG CARGO_LTO
 ARG CARGO_CGU
+ARG ENABLE_PGO
 
 WORKDIR /build
 
@@ -20,13 +22,30 @@ RUN mkdir -p src \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
        cargo build --release --bin oxide-gateway
 
-# Build actual source
+# Build actual source (optionally with LLVM Profile-Guided Optimization)
 COPY src ./src
 COPY tests ./tests
 RUN touch src/main.rs src/lib.rs \
-    && CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
-       CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
-       cargo build --release --bin oxide-gateway
+    && if [ "${ENABLE_PGO}" = "1" ]; then \
+        rustup component add llvm-tools-preview \
+        && LLVM_PROFDATA="$(find "$(rustc --print sysroot)" -name llvm-profdata -type f | head -n 1)" \
+        && rm -rf /tmp/pgo-data /tmp/pgo.profdata \
+        && RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
+           CARGO_PROFILE_RELEASE_LTO=thin \
+           CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+           cargo build --release --bin oxide-gateway \
+        && /build/target/release/oxide-gateway --pgo-train \
+        && "${LLVM_PROFDATA}" merge -o /tmp/pgo.profdata /tmp/pgo-data \
+        && RUSTFLAGS="-Cprofile-use=/tmp/pgo.profdata -Cllvm-args=-pgo-warn-missing-function" \
+           CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
+           CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
+           cargo build --release --bin oxide-gateway \
+        && rm -rf /tmp/pgo-data /tmp/pgo.profdata; \
+    else \
+        CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
+        cargo build --release --bin oxide-gateway; \
+    fi
 
 # Optional verification stage: fmt + clippy + unit & integration tests
 FROM builder AS test
@@ -39,7 +58,7 @@ RUN rustup component add rustfmt clippy \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
        cargo test --release
 
-# Stage 2: Minimal non-root runtime container (~15-20 MB)
+# Stage 2: Minimal non-root runtime container
 FROM debian:${DEBIAN_SUITE}-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

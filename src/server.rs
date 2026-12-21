@@ -5,10 +5,11 @@ use crate::proxy::{
     full_body, proxy_request, resolve_request_id, GatewayCounters, RuntimeSnapshot,
 };
 use crate::upstream::UpstreamStats;
+use crate::util::CachePadded;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::header;
+use http::header::{self, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -33,8 +34,8 @@ pub struct GatewayState {
     pub config_path: Option<PathBuf>,
     pub counters: GatewayCounters,
     pub draining: AtomicBool,
-    pub in_flight: AtomicUsize,
-    pub active_connections: AtomicUsize,
+    pub in_flight: CachePadded<AtomicUsize>,
+    pub active_connections: CachePadded<AtomicUsize>,
 }
 
 impl GatewayState {
@@ -45,8 +46,8 @@ impl GatewayState {
             config_path,
             counters: GatewayCounters::default(),
             draining: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-            active_connections: AtomicUsize::new(0),
+            in_flight: CachePadded::new(AtomicUsize::new(0)),
+            active_connections: CachePadded::new(AtomicUsize::new(0)),
         }))
     }
 
@@ -99,6 +100,7 @@ struct GatewayStatsResponse {
     rate_limited: u64,
     overload_sheds: u64,
     edge_cache_hits: u64,
+    edge_cache_coalesced: u64,
     edge_cache_misses: u64,
     body_too_large: u64,
     upstream_errors: u64,
@@ -117,6 +119,10 @@ pub fn bind_listener(addr: SocketAddr, backlog: u32) -> Result<TcpListener> {
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    #[cfg(unix)]
+    {
+        let _ = socket.set_reuseport(true);
+    }
     socket.bind(addr)?;
     Ok(socket.listen(backlog)?)
 }
@@ -192,10 +198,14 @@ pub async fn serve_with_listeners(
             server_cfg.header_read_timeout_secs.max(1),
         ))
         .max_buf_size(64 * 1024)
+        .pipeline_flush(true)
         .keep_alive(true);
     builder
         .http2()
         .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(4 * 1024 * 1024)
         .max_concurrent_streams(Some(512))
         .max_header_list_size(64 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
@@ -253,7 +263,10 @@ pub async fn serve_with_listeners(
         let state_clone = Arc::clone(&state);
         let builder_clone = Arc::clone(&builder);
         let watcher = graceful.watcher();
-        let remote_ip: Arc<str> = Arc::from(remote_addr.ip().to_string());
+        let remote_ip_str = remote_addr.ip().to_string();
+        let remote_ip_header = HeaderValue::from_str(&remote_ip_str)
+            .unwrap_or_else(|_| HeaderValue::from_static("0.0.0.0"));
+        let remote_ip: Arc<str> = Arc::from(remote_ip_str);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -262,7 +275,8 @@ pub async fn serve_with_listeners(
             let svc = service_fn(move |req: Request<Incoming>| {
                 let st = Arc::clone(&svc_state);
                 let ip = Arc::clone(&remote_ip);
-                async move { Ok::<_, Infallible>(handle_public_request(&st, req, &ip).await) }
+                let ip_hdr = remote_ip_header.clone();
+                async move { Ok::<_, Infallible>(handle_public_request(&st, req, &ip, &ip_hdr).await) }
             });
 
             let conn = builder_clone.serve_connection(io, svc);
@@ -303,6 +317,7 @@ async fn handle_public_request(
     state: &GatewayState,
     req: Request<Incoming>,
     remote_ip: &str,
+    remote_ip_header: &HeaderValue,
 ) -> Response<ProxyBody> {
     state
         .counters
@@ -323,7 +338,7 @@ async fn handle_public_request(
         state.counters.healthz_hits.fetch_add(1, Ordering::Relaxed);
         return build_healthz_response(
             state,
-            &snap.config.server.service_name,
+            &snap,
             method == Method::HEAD,
             &snap.request_id_header,
             &request_id,
@@ -334,7 +349,15 @@ async fn handle_public_request(
         return build_stats_response(state, &snap);
     }
 
-    proxy_request(&snap, &state.counters, req, remote_ip, request_id).await
+    proxy_request(
+        &snap,
+        &state.counters,
+        req,
+        remote_ip,
+        remote_ip_header,
+        request_id,
+    )
+    .await
 }
 
 async fn serve_admin_listener(
@@ -405,7 +428,7 @@ fn handle_admin_request(state: &GatewayState, req: Request<Incoming>) -> Respons
     if (method == Method::GET || method == Method::HEAD) && (path == "/healthz" || path == "/up") {
         return build_healthz_response(
             state,
-            &snap.config.server.service_name,
+            &snap,
             method == Method::HEAD,
             &snap.request_id_header,
             &request_id,
@@ -459,34 +482,37 @@ fn handle_admin_request(state: &GatewayState, req: Request<Incoming>) -> Respons
         .unwrap()
 }
 
+/// Zero-allocation `/healthz` fast-path using pre-serialized JSON & Content-Length.
 fn build_healthz_response(
     state: &GatewayState,
-    service_name: &str,
+    snap: &RuntimeSnapshot,
     head_only: bool,
     request_id_header: &http::header::HeaderName,
-    request_id: &http::header::HeaderValue,
+    request_id: &HeaderValue,
 ) -> Response<ProxyBody> {
     let draining = state.draining.load(Ordering::Relaxed);
-    let (status, status_str) = if draining {
-        (StatusCode::SERVICE_UNAVAILABLE, "draining")
+    let (status, body_bytes, len_hdr) = if draining {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &snap.healthz_draining_body,
+            &snap.healthz_draining_len,
+        )
     } else {
-        (StatusCode::OK, "ok")
+        (StatusCode::OK, &snap.healthz_ok_body, &snap.healthz_ok_len)
     };
-    let payload = serde_json::json!({
-        "service": service_name,
-        "status": status_str,
-    });
-    let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
-    let len = bytes.len();
-    let body = if head_only { Bytes::new() } else { bytes };
+    let body = if head_only {
+        ProxyBody::empty()
+    } else {
+        ProxyBody::full(body_bytes.clone())
+    };
 
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CONTENT_LENGTH, len_hdr)
         .header(request_id_header, request_id)
         .header("x-powered-by", "oxide-gateway")
-        .body(full_body(body))
+        .body(body)
         .unwrap()
 }
 
@@ -496,7 +522,7 @@ fn build_stats_response(state: &GatewayState, snap: &RuntimeSnapshot) -> Respons
     } else {
         "ok"
     };
-    let (edge_cache_hits, edge_cache_misses) = snap.edge_caches.totals();
+    let (edge_cache_hits, edge_cache_coalesced, edge_cache_misses) = snap.edge_caches.totals();
     let payload = GatewayStatsResponse {
         service: snap.config.server.service_name.clone(),
         status,
@@ -508,6 +534,7 @@ fn build_stats_response(state: &GatewayState, snap: &RuntimeSnapshot) -> Respons
         rate_limited: state.counters.rate_limited.load(Ordering::Relaxed),
         overload_sheds: state.counters.overload_sheds.load(Ordering::Relaxed),
         edge_cache_hits,
+        edge_cache_coalesced,
         edge_cache_misses,
         body_too_large: state.counters.body_too_large.load(Ordering::Relaxed),
         upstream_errors: state.counters.upstream_errors.load(Ordering::Relaxed),
@@ -543,7 +570,7 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
         "# TYPE oxide_gateway_rate_limited_total counter\noxide_gateway_rate_limited_total {}",
         state.counters.rate_limited.load(Ordering::Relaxed)
     );
-    let (edge_cache_hits, edge_cache_misses) = snap.edge_caches.totals();
+    let (edge_cache_hits, edge_cache_coalesced, edge_cache_misses) = snap.edge_caches.totals();
     let _ = writeln!(
         out,
         "# TYPE oxide_gateway_overload_sheds_total counter\noxide_gateway_overload_sheds_total {}",
@@ -552,6 +579,10 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
     let _ = writeln!(
         out,
         "# TYPE oxide_gateway_edge_cache_hits_total counter\noxide_gateway_edge_cache_hits_total {edge_cache_hits}"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE oxide_gateway_edge_cache_coalesced_total counter\noxide_gateway_edge_cache_coalesced_total {edge_cache_coalesced}"
     );
     let _ = writeln!(
         out,

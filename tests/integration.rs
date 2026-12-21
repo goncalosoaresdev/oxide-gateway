@@ -1370,3 +1370,86 @@ async fn edge_response_cache_zstd_etag_and_tenant_isolation() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn edge_response_cache_singleflight_coalesces_stampede() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&upstream_hits);
+
+    let (cat_addr, _stop) = spawn_http_mock(move |_req| {
+        let hits = Arc::clone(&hits_c);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=30")
+                .body(Full::new(Bytes::from_static(br#"{"popular":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.catalog_service]
+        servers = ["http://{cat_addr}"]
+
+        [[routes]]
+        prefix = "/api/v1/popular"
+        upstream = "catalog_service"
+        [routes.cache]
+        ttl_secs = 30
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let c = client.clone();
+        let uri: http::Uri = format!("http://{pub_addr}/api/v1/popular/top")
+            .parse()
+            .unwrap();
+        handles.push(tokio::spawn(async move {
+            let resp = c.get(uri).await.unwrap();
+            let status = resp.status();
+            let cache_hdr = resp
+                .headers()
+                .get("x-gateway-cache")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, cache_hdr, body)
+        }));
+    }
+
+    for h in handles {
+        let (status, cache_hdr, body) = h.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(
+            cache_hdr.as_deref(),
+            Some("MISS") | Some("COALESCED") | Some("HIT")
+        ));
+        assert_eq!(body.as_ref(), br#"{"popular":true}"#);
+    }
+
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        1,
+        "Edge cache singleflight must coalesce 20 concurrent cold misses into 1 upstream call"
+    );
+
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(stats["edge_cache_coalesced"].as_u64().unwrap() >= 1);
+
+    let _ = shutdown_tx.send(true);
+}
