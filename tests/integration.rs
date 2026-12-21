@@ -1042,3 +1042,331 @@ async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalida
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn oxidephp_saturation_aware_lb_and_proactive_load_shedding() {
+    let node2_overloaded = Arc::new(AtomicBool::new(false));
+    let node2_overloaded_c = Arc::clone(&node2_overloaded);
+
+    // Node 1: heavily saturated OxidePHP node (20 in-flight across 2 workers = 10.0 > threshold 8.0)
+    let (node1_addr, _stop1) = spawn_h2c_only_mock(|req| async move {
+        if req.uri().path() == "/healthz" {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(br#"{"status":"ok"}"#)))
+                .unwrap();
+        }
+        if req.uri().path() == "/_oxide/stats" {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"status":"ok","active_workers":2,"in_flight":20,"peak_php_memory_mb":95.2,"worker_recycles":3}"#,
+                )))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("x-served-by", "oxide-saturated-1")
+            .body(Full::new(Bytes::from_static(b"from-1")))
+            .unwrap()
+    })
+    .await;
+
+    // Node 2: healthy OxidePHP node with plenty of worker headroom (1 in-flight across 8 workers)
+    let (node2_addr, _stop2) = spawn_h2c_only_mock(move |req| {
+        let overloaded = Arc::clone(&node2_overloaded_c);
+        async move {
+            if req.uri().path() == "/healthz" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(br#"{"status":"ok"}"#)))
+                    .unwrap();
+            }
+            if req.uri().path() == "/_oxide/stats" {
+                let in_flight = if overloaded.load(Ordering::SeqCst) {
+                    80
+                } else {
+                    1
+                };
+                let body = format!(
+                    r#"{{"status":"ok","active_workers":8,"in_flight":{in_flight},"peak_php_memory_mb":32.5,"worker_recycles":0}}"#
+                );
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("x-served-by", "oxide-healthy-2")
+                .body(Full::new(Bytes::from_static(b"from-2")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.oxide_app]
+        servers = ["http://{node1_addr}", "http://{node2_addr}"]
+        protocol = "h2c"
+        h2c_connections = 2
+        h2c_stream_window_kb = 1024
+        h2c_conn_window_kb = 4096
+        overload_in_flight_per_worker = 8.0
+        [upstreams.oxide_app.health_check]
+        path = "/healthz"
+        oxide_stats_path = "/_oxide/stats"
+        interval_secs = 1
+        timeout_ms = 500
+
+        [[routes]]
+        prefix = "/api/v1/work"
+        upstream = "oxide_app"
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // Wait for initial OxidePHP telemetry scrape
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 1. Saturated node-1 is skipped; all traffic goes to healthy node-2 over striped h2c
+    for i in 0..4 {
+        let resp = client
+            .get(
+                format!("http://{pub_addr}/api/v1/work/{i}")
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-served-by")
+                .and_then(|v| v.to_str().ok()),
+            Some("oxide-healthy-2")
+        );
+    }
+
+    // 2. Admin `/_oxide/stats` & `/metrics` expose scraped OxidePHP runtime telemetry
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(stats["upstreams"]["oxide_app"]["h2c_connections"], 2);
+    assert_eq!(
+        stats["upstreams"]["oxide_app"]["nodes"][1]["oxide_active_workers"],
+        8
+    );
+
+    let metrics_resp = client
+        .get(format!("http://{admin_addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics.contains("oxide_gateway_upstream_oxide_active_workers"));
+
+    // 3. Once node-2 ALSO saturates (80 in-flight / 8 workers = 10.0 >= 8.0), gateway sheds with 503 Retry-After
+    node2_overloaded.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let resp = client
+        .get(
+            format!("http://{pub_addr}/api/v1/work/shed")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let err: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err["error"], "upstream_overloaded");
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn edge_response_cache_zstd_etag_and_tenant_isolation() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&upstream_hits);
+
+    let (cat_addr, _stop) = spawn_http_mock(move |req| {
+        let hits = Arc::clone(&hits_c);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let tenant = req
+                .headers()
+                .get("x-tenant-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("none");
+            // Repetitive payload > 256 bytes so zstd compression engages cleanly
+            let items: Vec<String> = (0..25)
+                .map(|i| format!("catalog-item-{tenant}-{i}-hit-{n}"))
+                .collect();
+            let body = serde_json::to_vec(&serde_json::json!({
+                "tenant": tenant,
+                "hit": n,
+                "items": items
+            }))
+            .unwrap();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=30")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.catalog_service]
+        servers = ["http://{cat_addr}"]
+
+        [[routes]]
+        prefix = "/api/v1/catalog"
+        upstream = "catalog_service"
+        [routes.cache]
+        ttl_secs = 30
+        cache_authenticated = true
+        vary_headers = ["X-Tenant-Id"]
+        compress = true
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // 1. First GET for tenant-A -> MISS, returns ETag
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/catalog/list"))
+        .header("x-tenant-id", "tenant-A")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-gateway-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let plain_body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Second GET for tenant-A with `Accept-Encoding: zstd` -> HIT + zstd compressed!
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/catalog/list"))
+        .header("x-tenant-id", "tenant-A")
+        .header(header::ACCEPT_ENCODING, "zstd, gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-gateway-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("zstd")
+    );
+    let compressed = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(compressed.len() < plain_body.len());
+    let decoded = zstd::bulk::decompress(&compressed, 64 * 1024).unwrap();
+    assert_eq!(decoded, plain_body.as_ref());
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Conditional GET with `If-None-Match` -> 304 Not Modified
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/catalog/list"))
+        .header("x-tenant-id", "tenant-A")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Different tenant-B is partitioned cleanly -> MISS (no cross-tenant cache leak!)
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/catalog/list"))
+        .header("x-tenant-id", "tenant-B")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-gateway-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json["tenant"], "tenant-B");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // 5. Admin cache purge invalidates edge response cache too
+    let purge_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{admin_addr}/_oxide/cache/purge"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        client.request(purge_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/catalog/list"))
+        .header("x-tenant-id", "tenant-A")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("x-gateway-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    let _ = shutdown_tx.send(true);
+}

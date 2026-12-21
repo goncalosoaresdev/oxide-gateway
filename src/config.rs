@@ -87,6 +87,21 @@ pub struct UpstreamConfig {
     pub pool_idle_timeout_secs: u64,
     #[serde(default = "default_pool_max_idle_per_host")]
     pub pool_max_idle_per_host: usize,
+    /// Number of striped HTTP/2 (`h2c`) client channels per upstream cluster (1..=16)
+    #[serde(default = "default_h2c_connections")]
+    pub h2c_connections: usize,
+    /// HTTP/2 initial per-stream flow-control window in KiB (default 1024 KiB = 1 MiB)
+    #[serde(default = "default_h2c_stream_window_kb")]
+    pub h2c_stream_window_kb: u32,
+    /// HTTP/2 initial connection flow-control window in KiB (default 4096 KiB = 4 MiB)
+    #[serde(default = "default_h2c_conn_window_kb")]
+    pub h2c_conn_window_kb: u32,
+    /// Periodic async DNS discovery & IP expansion interval in seconds (0 = disabled)
+    #[serde(default)]
+    pub dns_refresh_secs: u64,
+    /// Proactive OxidePHP overload shedding threshold (in-flight requests per active PHP worker)
+    #[serde(default)]
+    pub overload_in_flight_per_worker: Option<f64>,
     #[serde(default)]
     pub retries: usize,
     #[serde(default)]
@@ -107,6 +122,12 @@ pub struct HealthCheckConfig {
     pub unhealthy_threshold: u32,
     #[serde(default = "default_healthy_threshold")]
     pub healthy_threshold: u32,
+    /// Optional OxidePHP stats endpoint (e.g., `/_oxide/stats`) for worker-saturation-aware LB
+    #[serde(default)]
+    pub oxide_stats_path: Option<String>,
+    /// Optional OxidePHP admin port (e.g., `9090`) if `/_oxide/stats` is served on the admin port
+    #[serde(default)]
+    pub oxide_admin_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,9 +299,30 @@ pub struct RouteConfig {
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
     #[serde(default)]
+    pub cache: Option<RouteCacheConfig>,
+    #[serde(default)]
     pub add_request_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub add_response_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteCacheConfig {
+    #[serde(default = "default_edge_cache_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_edge_cache_max_entries")]
+    pub max_entries: u64,
+    #[serde(default = "default_edge_cache_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Allow caching authenticated responses (partitioned via `vary_headers`, e.g. `["X-Tenant-Id"]`)
+    #[serde(default)]
+    pub cache_authenticated: bool,
+    /// Request headers partitioned into the cache key (e.g. `["X-Tenant-Id", "Accept-Language"]`)
+    #[serde(default)]
+    pub vary_headers: Vec<String>,
+    /// Lazily compress cached responses with zstd/gzip based on `Accept-Encoding`
+    #[serde(default = "default_true")]
+    pub compress: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -410,6 +452,24 @@ fn default_redis_cache_value() -> String {
 fn default_redis_write_ttl_secs() -> u64 {
     60
 }
+fn default_h2c_connections() -> usize {
+    2
+}
+fn default_h2c_stream_window_kb() -> u32 {
+    1024
+}
+fn default_h2c_conn_window_kb() -> u32 {
+    4096
+}
+fn default_edge_cache_ttl_secs() -> u64 {
+    15
+}
+fn default_edge_cache_max_entries() -> u64 {
+    10_000
+}
+fn default_edge_cache_max_body_bytes() -> usize {
+    1024 * 1024
+}
 
 impl GatewayConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -484,6 +544,18 @@ impl GatewayConfig {
                 }
                 if hc.interval_secs == 0 {
                     bail!("Upstream '{name}' health_check.interval_secs must be >= 1");
+                }
+                if let Some(sp) = &hc.oxide_stats_path {
+                    if !sp.starts_with('/') {
+                        bail!(
+                            "Upstream '{name}' health_check.oxide_stats_path '{sp}' must start with '/'"
+                        );
+                    }
+                }
+            }
+            if let Some(ratio) = upstream.overload_in_flight_per_worker {
+                if ratio <= 0.0 {
+                    bail!("Upstream '{name}' overload_in_flight_per_worker must be > 0.0");
                 }
             }
         }
@@ -726,6 +798,19 @@ impl GatewayConfig {
                 if let Some(h) = rl.key.strip_prefix("header:") {
                     HeaderName::from_str(h)
                         .with_context(|| format!("Route #{idx} invalid rate_limit header '{h}'"))?;
+                }
+            }
+            if let Some(rc) = &route.cache {
+                if rc.ttl_secs == 0 {
+                    bail!("Route #{idx} cache.ttl_secs must be >= 1");
+                }
+                if rc.max_body_bytes == 0 {
+                    bail!("Route #{idx} cache.max_body_bytes must be > 0");
+                }
+                for h in &rc.vary_headers {
+                    HeaderName::from_str(h).with_context(|| {
+                        format!("Route #{idx} invalid cache.vary_headers '{h}'")
+                    })?;
                 }
             }
         }

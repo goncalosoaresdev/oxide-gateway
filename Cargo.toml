@@ -24,6 +24,7 @@ arc-swap = "1.7"
 blake3 = "1.5"
 bytes = "1.9"
 clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.1"
 futures-util = "0.3"
 hmac = "0.13"
 http = "1.2"
@@ -43,6 +44,7 @@ tokio = { version = "1.42", features = ["full"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zstd = "0.13"
 
 [profile.release]
 opt-level = 3

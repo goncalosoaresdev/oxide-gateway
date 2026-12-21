@@ -36,11 +36,18 @@ open_duration_secs = 15
 [upstreams.catalog_service]
 servers = ["http://catalog-service:8000"]
 protocol = "h2c"
+h2c_connections = 2
+h2c_stream_window_kb = 1024
+h2c_conn_window_kb = 4096
+# dns_refresh_secs = 15                 # Enable dynamic multi-A-record ECS/K8s service discovery
+# overload_in_flight_per_worker = 16.0  # Shed load with 503 Retry-After when PHP workers saturate
 connect_timeout_ms = 2000
 request_timeout_ms = 30000
 retries = 1
 [upstreams.catalog_service.health_check]
 path = "/healthz"
+# oxide_stats_path = "/_oxide/stats"    # Scrape OxidePHP worker saturation & memory telemetry
+# oxide_admin_port = 9090               # OxidePHP isolated admin port
 interval_secs = 5
 timeout_ms = 1000
 [upstreams.catalog_service.circuit_breaker]
@@ -179,6 +186,12 @@ name = "catalog-api"
 prefix = "/api/v1/catalog"
 upstream = "catalog_service"
 auth = "internal_verify"
+# Optional edge GET response cache (zstd/gzip + ETag 304, tenant-partitioned)
+# [routes.cache]
+# ttl_secs = 15
+# cache_authenticated = true
+# vary_headers = ["X-Tenant-Id"]
+# compress = true
 
 [[routes]]
 name = "orders-api"
