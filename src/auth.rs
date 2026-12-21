@@ -58,6 +58,7 @@ pub struct AuthPolicyStats {
     pub total_checks: u64,
     pub cache_hits: u64,
     pub coalesced_hits: u64,
+    pub cache_skipped_cache_control: u64,
     pub jwt_local_hits: u64,
     pub jwt_rejected: u64,
     pub redis_hits: u64,
@@ -120,6 +121,8 @@ pub struct CompiledAuthPolicy {
     total_checks: AtomicU64,
     cache_hits: AtomicU64,
     coalesced_hits: AtomicU64,
+    cache_skipped_cache_control: AtomicU64,
+    warned_cache_control_skip: AtomicBool,
     jwt_local_hits: AtomicU64,
     jwt_rejected: AtomicU64,
     upstream_calls: AtomicU64,
@@ -249,6 +252,8 @@ impl CompiledAuthPolicy {
             total_checks: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             coalesced_hits: AtomicU64::new(0),
+            cache_skipped_cache_control: AtomicU64::new(0),
+            warned_cache_control_skip: AtomicBool::new(false),
             jwt_local_hits: AtomicU64::new(0),
             jwt_rejected: AtomicU64::new(0),
             upstream_calls: AtomicU64::new(0),
@@ -304,6 +309,7 @@ impl CompiledAuthPolicy {
             total_checks: self.total_checks.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             coalesced_hits: self.coalesced_hits.load(Ordering::Relaxed),
+            cache_skipped_cache_control: self.cache_skipped_cache_control.load(Ordering::Relaxed),
             jwt_local_hits: self.jwt_local_hits.load(Ordering::Relaxed),
             jwt_rejected: self.jwt_rejected.load(Ordering::Relaxed),
             redis_hits,
@@ -853,6 +859,7 @@ impl CompiledAuthPolicy {
             if directive.eq_ignore_ascii_case("no-store")
                 || directive.eq_ignore_ascii_case("no-cache")
             {
+                self.record_cache_control_skip(cc);
                 return (false, Duration::ZERO);
             }
             if let Some(rest) = directive
@@ -866,9 +873,27 @@ impl CompiledAuthPolicy {
         }
 
         match max_age {
-            Some(0) => (false, Duration::ZERO),
+            Some(0) => {
+                self.record_cache_control_skip(cc);
+                (false, Duration::ZERO)
+            }
             Some(secs) => (true, Duration::from_secs(secs).min(self.cache_ttl)),
             None => (true, self.cache_ttl),
+        }
+    }
+
+    fn record_cache_control_skip(&self, cache_control: &str) {
+        self.cache_skipped_cache_control
+            .fetch_add(1, Ordering::Relaxed);
+        if !self.warned_cache_control_skip.swap(true, Ordering::Relaxed) {
+            warn!(
+                policy = %self.name,
+                cache_control = %cache_control,
+                "Auth upstream returned non-cacheable Cache-Control; skipping gateway Moka cache. \
+                 Note: Laravel/Symfony sends 'no-cache, private' by default — set \
+                 `respect_cache_control = false` in [auth.{}] or return `Cache-Control: private, max-age=N` to enable caching.",
+                self.name
+            );
         }
     }
 }

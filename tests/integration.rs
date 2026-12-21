@@ -1453,3 +1453,284 @@ async fn edge_response_cache_singleflight_coalesces_stampede() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn auth_cache_skip_diagnostics_cors_and_latency_histograms() {
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let auth_calls_c = Arc::clone(&auth_calls);
+
+    let (auth_addr, _auth_stop) = spawn_http_mock(move |req| {
+        let calls = Arc::clone(&auth_calls_c);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let auth = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer laravel-default" {
+                // Mirrors Laravel/Symfony's default response header
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "no-cache, private")
+                    .header("x-user-id", "55")
+                    .header("x-auth-cache", "HIT")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"message":"Unauthenticated."}"#,
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (orders_addr, _orders_stop) = spawn_http_mock(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [cors]
+        allow_origins = ["https://app.example.com"]
+        allow_credentials = true
+        max_age_secs = 3600
+
+        [upstreams.auth_service]
+        servers = ["http://{auth_addr}"]
+
+        [upstreams.orders_service]
+        servers = ["http://{orders_addr}"]
+
+        [auth.laravel_verify]
+        upstream = "auth_service"
+        path = "/api/internal/verify"
+        forward_headers = ["Authorization"]
+        cache_key_headers = ["Authorization"]
+        cache_ttl_secs = 30
+        respect_cache_control = true
+        [auth.laravel_verify.copy_response_headers]
+        x-user-id = "X-User-Id"
+
+        [[routes]]
+        name = "orders-api"
+        prefix = "/api/v1/orders"
+        upstream = "orders_service"
+        auth = "laravel_verify"
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // 1. CORS Preflight (`OPTIONS`) answered directly at edge (204, zero auth/upstream calls)
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri(format!("http://{pub_addr}/api/v1/orders"))
+        .header(header::ORIGIN, "https://app.example.com")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(preflight).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://app.example.com")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_MAX_AGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("3600")
+    );
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Two requests hitting Laravel default `Cache-Control: no-cache, private` increment
+    //    `cache_skipped_cache_control` and preserve CORS headers on allowed origin
+    for _ in 0..2 {
+        let req = Request::builder()
+            .uri(format!("http://{pub_addr}/api/v1/orders/1"))
+            .header(header::AUTHORIZATION, "Bearer laravel-default")
+            .header(header::ORIGIN, "https://app.example.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+    }
+
+    // 3. Unauthorized 401 STILL gets CORS headers for allowed origin (not for evil origin)
+    let unauth = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/orders/2"))
+        .header(header::ORIGIN, "https://app.example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(unauth).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://app.example.com")
+    );
+
+    let evil = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/orders/2"))
+        .header(header::ORIGIN, "https://evil.example.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(evil).await.unwrap();
+    assert!(resp
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 4. Verify `/_oxide/stats` surfaces `cache_skipped_cache_control == 2`
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        stats["auth"]["laravel_verify"]["cache_skipped_cache_control"],
+        2
+    );
+
+    // 5. Verify `/metrics` exposes both cache_skipped counter and OxidePHP-compatible latency histogram
+    let metrics_resp = client
+        .get(format!("http://{admin_addr}/metrics").parse().unwrap())
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics.contains(
+        "oxide_gateway_auth_cache_skipped_cache_control_total{policy=\"laravel_verify\"} 2"
+    ));
+    assert!(metrics.contains(
+        "oxide_gateway_request_duration_seconds_count{route=\"orders-api\",status_class=\"2xx\"} 3"
+    ));
+    assert!(metrics.contains(
+        "oxide_gateway_request_duration_seconds_count{route=\"orders-api\",status_class=\"4xx\"} 2"
+    ));
+    assert!(metrics.contains(
+        "oxide_gateway_request_duration_seconds_bucket{route=\"orders-api\",status_class=\"2xx\",le=\"0.001\"}"
+    ));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn tls_termination_sets_https_forwarded_proto() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    use tokio_rustls::TlsConnector;
+
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+
+    let tmp_dir = std::env::temp_dir().join(format!("oxide-gw-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let (up_addr, _up_stop) = spawn_http_mock(|req| async move {
+        let proto = req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("missing");
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from(format!("proto={proto}"))))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [server.tls]
+        cert_file = "{}"
+        key_file = "{}"
+
+        [upstreams.backend]
+        servers = ["http://{up_addr}"]
+
+        [[routes]]
+        prefix = "/api/v1/tls-check"
+        upstream = "backend"
+        "#,
+        cert_path.display(),
+        key_path.display()
+    );
+
+    let (pub_addr, _admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+
+    let mut root_store = RootCertStore::empty();
+    root_store.add(cert.cert.der().clone()).unwrap();
+    let client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = tokio::net::TcpStream::connect(pub_addr).await.unwrap();
+    let server_name = "localhost".try_into().unwrap();
+    let mut tls_stream = connector.connect(server_name, tcp).await.unwrap();
+
+    tls_stream
+        .write_all(
+            b"GET /api/v1/tls-check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp_buf = Vec::new();
+    tls_stream.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_text.starts_with("HTTP/1.1 200 OK"), "got: {resp_text}");
+    assert!(
+        resp_text.contains("proto=https"),
+        "expected X-Forwarded-Proto: https, got: {resp_text}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

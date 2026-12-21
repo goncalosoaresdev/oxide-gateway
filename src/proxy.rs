@@ -5,6 +5,7 @@ use crate::cache::{
     EdgeCacheRegistry,
 };
 use crate::config::GatewayConfig;
+use crate::cors::CompiledCors;
 use crate::ratelimit::RateLimiterRegistry;
 use crate::router::{CompiledRoute, Router};
 use crate::upstream::{PickOutcome, UpstreamRegistry};
@@ -31,6 +32,7 @@ pub struct RuntimeSnapshot {
     pub auth: AuthRegistry,
     pub rate_limiters: RateLimiterRegistry,
     pub edge_caches: EdgeCacheRegistry,
+    pub global_cors: Option<Arc<CompiledCors>>,
     pub request_id_header: HeaderName,
     pub healthz_ok_body: Bytes,
     pub healthz_ok_len: HeaderValue,
@@ -45,12 +47,18 @@ impl RuntimeSnapshot {
         let auth = AuthRegistry::build(&config.auth)?;
         let rate_limiters = RateLimiterRegistry::build(&config.routes);
         let edge_caches = EdgeCacheRegistry::build(&config.routes);
+        let global_cors = config
+            .cors
+            .as_ref()
+            .map(CompiledCors::compile)
+            .transpose()?;
         let router = Router::compile(
             &config.routes,
             &upstreams,
             &auth,
             &rate_limiters,
             &edge_caches,
+            global_cors.as_ref(),
         )?;
         let request_id_header = HeaderName::from_str(&config.server.request_id_header)?;
 
@@ -82,6 +90,7 @@ impl RuntimeSnapshot {
             auth,
             rate_limiters,
             edge_caches,
+            global_cors,
             request_id_header,
             healthz_ok_body: ok_bytes,
             healthz_ok_len,
@@ -182,20 +191,84 @@ pub async fn proxy_request(
     remote_ip: &str,
     remote_ip_header: &HeaderValue,
     request_id: HeaderValue,
+    is_tls: bool,
 ) -> Response<ProxyBody> {
+    let req_started = Instant::now();
     let req_id_hdr = &snapshot.request_id_header;
     let method = req.method().clone();
 
     let Some(route) = snapshot.router.match_request(&method, req.uri().path()) else {
+        // Answer CORS preflight even if route is method-restricted when global CORS is enabled
+        if let Some(cors) = &snapshot.global_cors {
+            if let Some(preflight) =
+                cors.try_handle_preflight(&method, req.headers(), req_id_hdr, &request_id)
+            {
+                return preflight;
+            }
+        }
         counters.route_not_found.fetch_add(1, Ordering::Relaxed);
-        return json_error(
+        let mut resp = json_error(
             StatusCode::NOT_FOUND,
             "route_not_found",
             "No gateway route matches the requested path",
             req_id_hdr,
             &request_id,
         );
+        if let Some(cors) = &snapshot.global_cors {
+            cors.apply_response_headers(req.headers().get(header::ORIGIN), resp.headers_mut());
+        }
+        return resp;
     };
+
+    // Edge CORS preflight fast-path (`OPTIONS` -> 204 No Content, zero auth/PHP hops)
+    let req_origin = route
+        .cors
+        .as_ref()
+        .and_then(|_| req.headers().get(header::ORIGIN).cloned());
+    if let Some(cors) = &route.cors {
+        if let Some(preflight) =
+            cors.try_handle_preflight(&method, req.headers(), req_id_hdr, &request_id)
+        {
+            route
+                .latency
+                .observe(preflight.status(), req_started.elapsed());
+            return preflight;
+        }
+    }
+
+    let mut resp = execute_matched_route(
+        snapshot,
+        counters,
+        route,
+        method,
+        req,
+        remote_ip,
+        remote_ip_header,
+        request_id,
+        is_tls,
+    )
+    .await;
+
+    if let Some(cors) = &route.cors {
+        cors.apply_response_headers(req_origin.as_ref(), resp.headers_mut());
+    }
+    route.latency.observe(resp.status(), req_started.elapsed());
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_matched_route(
+    snapshot: &RuntimeSnapshot,
+    counters: &GatewayCounters,
+    route: &CompiledRoute,
+    method: Method,
+    req: Request<Incoming>,
+    remote_ip: &str,
+    remote_ip_header: &HeaderValue,
+    request_id: HeaderValue,
+    is_tls: bool,
+) -> Response<ProxyBody> {
+    let req_id_hdr = &snapshot.request_id_header;
 
     // Fast-reject oversized Content-Length before touching auth or upstreams
     let max_body = snapshot.config.server.max_body_bytes;
@@ -298,6 +371,7 @@ pub async fn proxy_request(
         &request_id,
         req_id_hdr,
         snapshot.config.server.trust_forwarded_headers,
+        is_tls,
         strip_headers,
     );
 
@@ -756,6 +830,7 @@ fn apply_post_headers(
 }
 
 /// Zero-copy in-place request header sanitization & forwarding enrichment.
+#[allow(clippy::too_many_arguments)]
 fn sanitize_and_forward_headers_in_place(
     headers: &mut HeaderMap,
     remote_ip: &str,
@@ -763,6 +838,7 @@ fn sanitize_and_forward_headers_in_place(
     request_id: &HeaderValue,
     request_id_header: &HeaderName,
     trust_forwarded: bool,
+    is_tls: bool,
     strip_headers: &[HeaderName],
 ) {
     strip_hop_by_hop_in_place(headers);
@@ -795,7 +871,12 @@ fn sanitize_and_forward_headers_in_place(
     }
 
     if !trust_forwarded || !headers.contains_key("x-forwarded-proto") {
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        let proto = if is_tls {
+            HeaderValue::from_static("https")
+        } else {
+            HeaderValue::from_static("http")
+        };
+        headers.insert("x-forwarded-proto", proto);
     }
 
     headers.insert(request_id_header.clone(), request_id.clone());

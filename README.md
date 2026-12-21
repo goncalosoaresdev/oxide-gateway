@@ -25,7 +25,7 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
 - **Zero-Allocation Hot Path & Edge Offloading**
   - Concrete zero-boxing `ProxyBody`, in-place header sanitization, pre-baked Moka auth outcomes, lock-free atomic GCRA rate limiting, and cgroup v1/v2 CPU-quota-aware Tokio thread sizing.
   - Opt-in per-route **Edge Response Cache** (`moka` + `ETag`/`304 Not Modified` + lazy `zstd`/`gzip` compression + `Vary` tenant partitioning).
-- **Zero-Downtime Operations** — Graceful `SIGTERM`/`SIGINT` draining, live config reload via `SIGHUP` or `POST /_oxide/reload`, on-demand auth cache purge (`POST /_oxide/cache/purge`), JSON stats (`/_oxide/stats`), and Prometheus `/metrics` on an isolated admin port.
+- **Zero-Downtime Operations, Observability, CORS & TLS** — Graceful `SIGTERM`/`SIGINT` draining, live config reload via `SIGHUP` or `POST /_oxide/reload`, on-demand cache purge (`POST /_oxide/cache/purge`), JSON stats (`/_oxide/stats`), Prometheus `/metrics` with OxidePHP-aligned `oxide_gateway_request_duration_seconds` histograms (by `route` and `status_class`) and `cache_skipped_cache_control` diagnostics, declarative `[cors]` (edge `OPTIONS` preflight + error-response headers), and optional pure-Rust Rustls `[server.tls]` (ALPN `h2` + `http/1.1`).
 
 ---
 

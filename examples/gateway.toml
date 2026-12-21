@@ -15,6 +15,17 @@ drain_timeout_secs = 25
 request_id_header = "X-Request-Id"
 trust_forwarded_headers = true
 
+# Optional standalone TLS termination (pure-Rust Rustls with ALPN h2 + http/1.1)
+# [server.tls]
+# cert_file = "/etc/oxide-gateway/tls/fullchain.pem"
+# key_file = "/etc/oxide-gateway/tls/privkey.pem"
+
+# Optional global CORS policy (can also be overridden per-route via [routes.cors])
+# [cors]
+# allow_origins = ["https://app.example.com"]
+# allow_credentials = true
+# max_age_secs = 86400
+
 # ---------------------------------------------------------------------------
 # Upstreams (use protocol = "h2c" for OxidePHP services, "http1" otherwise)
 # ---------------------------------------------------------------------------
@@ -99,7 +110,10 @@ forward_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
 original_uri_header = "X-Original-URI"
 cache_key_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
 cache_ttl_secs = 15
-respect_cache_control = true
+# Note: Laravel/Symfony returns `Cache-Control: no-cache, private` by default.
+# Keep `false` to cache for `cache_ttl_secs` regardless, or set `true` and emit
+# an explicit `Cache-Control: private, max-age=15` from auth-service.
+respect_cache_control = false
 cache_max_entries = 50000
 gateway_cache_hit_value = "GATEWAY-HIT"
 

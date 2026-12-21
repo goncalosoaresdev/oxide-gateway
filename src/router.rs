@@ -1,6 +1,8 @@
 use crate::auth::{AuthRegistry, CompiledAuthPolicy};
 use crate::cache::{EdgeCacheRegistry, RouteEdgeCache};
 use crate::config::RouteConfig;
+use crate::cors::CompiledCors;
+use crate::metrics::RouteLatencyMetrics;
 use crate::ratelimit::{RateLimiterRegistry, RouteRateLimiter};
 use crate::upstream::{UpstreamCluster, UpstreamRegistry};
 use anyhow::{anyhow, Result};
@@ -88,6 +90,8 @@ pub struct CompiledRoute {
     pub auth: Option<Arc<CompiledAuthPolicy>>,
     pub rate_limiter: Option<Arc<RouteRateLimiter>>,
     pub edge_cache: Option<Arc<RouteEdgeCache>>,
+    pub cors: Option<Arc<CompiledCors>>,
+    pub latency: Arc<RouteLatencyMetrics>,
     pub strip_prefix: Option<String>,
     pub timeout: Option<Duration>,
     pub add_request_headers: Vec<(HeaderName, HeaderValue)>,
@@ -106,6 +110,7 @@ struct PrefixNode {
 pub struct Router {
     exact_routes: HashMap<Box<str>, Vec<CompiledRoute>>,
     prefix_root: PrefixNode,
+    route_latencies: Vec<(String, Arc<RouteLatencyMetrics>)>,
 }
 
 impl Router {
@@ -115,9 +120,11 @@ impl Router {
         auth_registry: &AuthRegistry,
         rate_limiters: &RateLimiterRegistry,
         edge_caches: &EdgeCacheRegistry,
+        global_cors: Option<&Arc<CompiledCors>>,
     ) -> Result<Self> {
         let mut exact_routes: HashMap<Box<str>, Vec<CompiledRoute>> = HashMap::new();
         let mut prefix_root = PrefixNode::default();
+        let mut route_latencies = Vec::with_capacity(routes.len());
 
         for (index, cfg) in routes.iter().enumerate() {
             let parsed_methods: Vec<Method> = cfg
@@ -143,6 +150,11 @@ impl Router {
 
             let rate_limiter = rate_limiters.get(index).cloned();
             let edge_cache = edge_caches.get(index).cloned();
+            let cors = match &cfg.cors {
+                Some(c) => Some(CompiledCors::compile(c)?),
+                None => global_cors.cloned(),
+            };
+            let latency = Arc::new(RouteLatencyMetrics::new());
 
             let add_request_headers = cfg
                 .add_request_headers
@@ -157,14 +169,18 @@ impl Router {
                 .collect::<Result<Vec<_>>>()?;
 
             if let Some(exact) = &cfg.exact {
+                let route_name = cfg.name.clone().unwrap_or_else(|| format!("exact:{exact}"));
+                route_latencies.push((route_name.clone(), Arc::clone(&latency)));
                 let compiled = CompiledRoute {
                     index,
-                    name: cfg.name.clone().unwrap_or_else(|| format!("exact:{exact}")),
+                    name: route_name,
                     methods,
                     upstream,
                     auth,
                     rate_limiter,
                     edge_cache,
+                    cors,
+                    latency,
                     strip_prefix: cfg.strip_prefix.clone(),
                     timeout: cfg.timeout_ms.map(Duration::from_millis),
                     add_request_headers,
@@ -177,17 +193,21 @@ impl Router {
                 sort_route_candidates(entry);
             } else if let Some(prefix) = &cfg.prefix {
                 let requires_trailing_slash = prefix.len() > 1 && prefix.ends_with('/');
+                let route_name = cfg
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("prefix:{prefix}"));
+                route_latencies.push((route_name.clone(), Arc::clone(&latency)));
                 let compiled = CompiledRoute {
                     index,
-                    name: cfg
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("prefix:{prefix}")),
+                    name: route_name,
                     methods,
                     upstream,
                     auth,
                     rate_limiter,
                     edge_cache,
+                    cors,
+                    latency,
                     strip_prefix: cfg.strip_prefix.clone(),
                     timeout: cfg.timeout_ms.map(Duration::from_millis),
                     add_request_headers,
@@ -213,7 +233,12 @@ impl Router {
         Ok(Self {
             exact_routes,
             prefix_root,
+            route_latencies,
         })
+    }
+
+    pub fn route_latencies(&self) -> &[(String, Arc<RouteLatencyMetrics>)] {
+        &self.route_latencies
     }
 
     #[inline]
@@ -327,7 +352,7 @@ mod tests {
         let auth = AuthRegistry::build(&cfg.auth).unwrap();
         let rls = RateLimiterRegistry::build(&cfg.routes);
         let ecs = EdgeCacheRegistry::build(&cfg.routes);
-        let router = Router::compile(&cfg.routes, &upstreams, &auth, &rls, &ecs).unwrap();
+        let router = Router::compile(&cfg.routes, &upstreams, &auth, &rls, &ecs, None).unwrap();
 
         assert_eq!(
             router
