@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     check_config: bool,
 
+    /// Run built-in PGO training workload against an ephemeral mock upstream and exit
+    #[arg(long, default_value_t = false, hide = true)]
+    pgo_train: bool,
+
     /// Log format: pretty or json
     #[arg(long, env = "OXIDE_LOG_FORMAT", default_value = "pretty")]
     log_format: String,
@@ -88,6 +92,15 @@ fn detect_container_cpus() -> usize {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(&cli.log_format);
+
+    if cli.pgo_train {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("oxide-pgo")
+            .enable_all()
+            .build()?;
+        return rt.block_on(oxide_gateway::pgo::run_pgo_training());
+    }
 
     let mut cfg = GatewayConfig::from_file(&cli.config)?;
     if let Some(listen) = cli.listen {

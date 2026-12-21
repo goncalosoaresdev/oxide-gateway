@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Built-in Profile-Guided Optimization (PGO)** (`ENABLE_PGO=1` in `Dockerfile` and `.github/workflows/release.yml`, driven by `oxide-gateway --pgo-train`) for optimal LLVM branch layout on Hyper, Tokio, Moka, and `h2c` hot paths.
+- **Edge Cache Singleflight Stampede Coalescing**: concurrent cold misses for the same GET cache key coalesce into a single upstream OxidePHP call (`X-Gateway-Cache: COALESCED` + `edge_cache_coalesced` metrics).
+
+### Changed
+- **O(path-depth) Segment Radix Trie Router & Pre-Linked Routes**: replaced linear prefix scan + `Vec<Method>` with a segment trie + `u16` `MethodMask` bitmask and pre-linked `Arc` handles to upstreams, auth policies, rate limiters, and edge caches (zero `HashMap` lookups per request).
+- **128-Byte Cache-Line-Padded Atomics & Zero-Alloc Fast Paths**: padded hot counters (`CachePadded<T>`) to eliminate cross-core false sharing, pre-serialized `/healthz` responses, pre-computed per-connection client IP `HeaderValue`, added zero-alloc stack `u64` header formatting, enabled Unix `SO_REUSEPORT`, `http1().pipeline_flush(true)`, and tuned inbound HTTP/2 adaptive flow-control windows (`1 MiB` / `4 MiB`).
+
+## [0.0.2] - 2026-12-21
+
+### Added
 - **OxidePHP Deep Integration**: live `/_oxide/stats` telemetry scraping (`active_workers`, `in_flight`, `peak_php_memory_mb`, `worker_recycles`), worker-saturation-normalized Peak-EWMA load balancing, and proactive `503 Retry-After` overload shedding (`overload_in_flight_per_worker`).
 - **Striped HTTP/2 (`h2c`) Upstreams & Tuned Windows**: multi-socket `h2c_connections` striping with configurable `1 MiB` stream / `4 MiB` connection flow-control windows.
 - **Dynamic Async DNS Discovery**: periodic `dns_refresh_secs` expansion of multi-A-record ECS/Kubernetes service names into individual load-balanced nodes.

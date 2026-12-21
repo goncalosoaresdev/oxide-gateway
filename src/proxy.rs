@@ -1,13 +1,14 @@
 use crate::auth::{AuthDecision, AuthOutcome, AuthRegistry};
 use crate::body::ProxyBody;
 use crate::cache::{
-    build_cached_http_response, negotiate_encoding, CachedResponse, EdgeCacheRegistry,
-    RouteEdgeCache,
+    build_cached_http_response, negotiate_encoding, CachedResponse, EdgeCacheOutcome,
+    EdgeCacheRegistry,
 };
 use crate::config::GatewayConfig;
 use crate::ratelimit::RateLimiterRegistry;
 use crate::router::{CompiledRoute, Router};
 use crate::upstream::{PickOutcome, UpstreamRegistry};
+use crate::util::{u64_to_header_value, CachePadded};
 use anyhow::Result;
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -31,17 +32,44 @@ pub struct RuntimeSnapshot {
     pub rate_limiters: RateLimiterRegistry,
     pub edge_caches: EdgeCacheRegistry,
     pub request_id_header: HeaderName,
+    pub healthz_ok_body: Bytes,
+    pub healthz_ok_len: HeaderValue,
+    pub healthz_draining_body: Bytes,
+    pub healthz_draining_len: HeaderValue,
     health_shutdown_tx: watch::Sender<bool>,
 }
 
 impl RuntimeSnapshot {
     pub fn compile(config: GatewayConfig) -> Result<Self> {
-        let router = Router::compile(&config.routes)?;
         let upstreams = UpstreamRegistry::build(&config.upstreams)?;
         let auth = AuthRegistry::build(&config.auth)?;
         let rate_limiters = RateLimiterRegistry::build(&config.routes);
         let edge_caches = EdgeCacheRegistry::build(&config.routes);
+        let router = Router::compile(
+            &config.routes,
+            &upstreams,
+            &auth,
+            &rate_limiters,
+            &edge_caches,
+        )?;
         let request_id_header = HeaderName::from_str(&config.server.request_id_header)?;
+
+        let ok_bytes = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "service": config.server.service_name,
+                "status": "ok",
+            }))
+            .unwrap_or_default(),
+        );
+        let draining_bytes = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "service": config.server.service_name,
+                "status": "draining",
+            }))
+            .unwrap_or_default(),
+        );
+        let healthz_ok_len = u64_to_header_value(ok_bytes.len() as u64);
+        let healthz_draining_len = u64_to_header_value(draining_bytes.len() as u64);
 
         let (health_shutdown_tx, health_shutdown_rx) = watch::channel(false);
         upstreams.spawn_background_tasks(health_shutdown_rx.clone());
@@ -55,6 +83,10 @@ impl RuntimeSnapshot {
             rate_limiters,
             edge_caches,
             request_id_header,
+            healthz_ok_body: ok_bytes,
+            healthz_ok_len,
+            healthz_draining_body: draining_bytes,
+            healthz_draining_len,
             health_shutdown_tx,
         })
     }
@@ -70,11 +102,12 @@ impl Drop for RuntimeSnapshot {
     }
 }
 
+/// Cache-line-padded atomic counters to eliminate false sharing across Tokio worker cores.
 #[derive(Default)]
 pub struct GatewayCounters {
-    pub total_requests: AtomicU64,
-    pub proxied_requests: AtomicU64,
-    pub healthz_hits: AtomicU64,
+    pub total_requests: CachePadded<AtomicU64>,
+    pub proxied_requests: CachePadded<AtomicU64>,
+    pub healthz_hits: CachePadded<AtomicU64>,
     pub route_not_found: AtomicU64,
     pub rate_limited: AtomicU64,
     pub overload_sheds: AtomicU64,
@@ -147,6 +180,7 @@ pub async fn proxy_request(
     counters: &GatewayCounters,
     req: Request<Incoming>,
     remote_ip: &str,
+    remote_ip_header: &HeaderValue,
     request_id: HeaderValue,
 ) -> Response<ProxyBody> {
     let req_id_hdr = &snapshot.request_id_header;
@@ -183,21 +217,11 @@ pub async fn proxy_request(
         }
     }
 
-    // 1. Auth policy verification (3-tier: Moka RAM -> Local JWT / Direct Redis -> Upstream)
+    // 1. Auth policy verification (direct pre-linked Arc — zero HashMap lookup!)
     let mut auth_outcome: Option<Arc<AuthOutcome>> = None;
     let mut strip_headers: &[HeaderName] = &[];
 
-    if let Some(auth_name) = &route.auth {
-        let Some(policy) = snapshot.auth.get(auth_name) else {
-            counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "auth_policy_missing",
-                "Configured auth policy not loaded",
-                req_id_hdr,
-                &request_id,
-            );
-        };
+    if let Some(policy) = &route.auth {
         strip_headers = &policy.strip_request_headers;
 
         let orig_uri = req
@@ -258,16 +282,19 @@ pub async fn proxy_request(
             == 0
         && !parts.headers.contains_key(header::TRANSFER_ENCODING);
 
-    let client_encoding = negotiate_encoding(parts.headers.get(header::ACCEPT_ENCODING));
-    let if_none_match = parts
-        .headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let (client_encoding, if_none_match_val) = if route.edge_cache.is_some() {
+        (
+            negotiate_encoding(parts.headers.get(header::ACCEPT_ENCODING)),
+            parts.headers.get(header::IF_NONE_MATCH).cloned(),
+        )
+    } else {
+        (crate::cache::ClientEncoding::Identity, None)
+    };
 
     sanitize_and_forward_headers_in_place(
         &mut parts.headers,
         remote_ip,
+        remote_ip_header,
         &request_id,
         req_id_hdr,
         snapshot.config.server.trust_forwarded_headers,
@@ -283,9 +310,9 @@ pub async fn proxy_request(
         parts.headers.insert(k.clone(), v.clone());
     }
 
-    // 3. Optional lock-free GCRA rate limiter (runs after auth so verified headers can be keyed)
+    // 3. Optional lock-free GCRA rate limiter (direct pre-linked Arc — zero HashMap lookup!)
     let mut rl_remaining: Option<u32> = None;
-    if let Some(limiter) = snapshot.rate_limiters.get(route.index) {
+    if let Some(limiter) = &route.rate_limiter {
         let decision = limiter.check(remote_ip, &parts.headers);
         if !decision.allowed {
             counters.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -296,9 +323,10 @@ pub async fn proxy_request(
                 req_id_hdr,
                 &request_id,
             );
-            if let Ok(val) = HeaderValue::from_str(&decision.retry_after_secs.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
-            }
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                u64_to_header_value(decision.retry_after_secs),
+            );
             resp.headers_mut()
                 .insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
             return resp;
@@ -306,38 +334,7 @@ pub async fn proxy_request(
         rl_remaining = Some(decision.remaining);
     }
 
-    // 4. Optional zero-PHP Edge GET Response Cache (Moka + zstd/gzip + ETag 304)
-    let edge_cache_ctx: Option<(&Arc<RouteEdgeCache>, [u8; 32])> =
-        if let Some(ec) = snapshot.edge_caches.get(route.index) {
-            if ec.is_request_eligible(&method, &parts.headers) {
-                let pq = parts
-                    .uri
-                    .path_and_query()
-                    .map(|p| p.as_str())
-                    .unwrap_or_else(|| parts.uri.path());
-                let key = ec.compute_key(parts.headers.get(header::HOST), pq, &parts.headers);
-                if let Some(cached) = ec.get(&key).await {
-                    let mut resp = build_cached_http_response(
-                        &cached,
-                        client_encoding,
-                        if_none_match.as_deref(),
-                        method == Method::HEAD,
-                        req_id_hdr,
-                        &request_id,
-                        "HIT",
-                    );
-                    apply_post_headers(&mut resp, auth_outcome.as_deref(), route, rl_remaining);
-                    return resp;
-                }
-                Some((ec, key))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    // 5. Compute target PathAndQuery without re-parsing `http://host...` strings
+    // 4. Compute target PathAndQuery without re-parsing `http://host...` strings
     let target_pq = match compute_target_path_and_query(&parts.uri, route.strip_prefix.as_deref()) {
         Ok(pq) => pq,
         Err(e) => {
@@ -352,17 +349,210 @@ pub async fn proxy_request(
         }
     };
 
-    let Some(cluster) = snapshot.upstreams.get(&route.upstream) else {
-        counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-        return json_error(
-            StatusCode::BAD_GATEWAY,
-            "upstream_missing",
-            "Configured upstream cluster not found",
+    // 5. Optional zero-PHP Edge GET Response Cache with singleflight stampede coalescing
+    if let Some(ec) = &route.edge_cache {
+        if ec.is_request_eligible(&method, &parts.headers) {
+            let pq_str = parts
+                .uri
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or_else(|| parts.uri.path());
+            let cache_key = ec.compute_key(parts.headers.get(header::HOST), pq_str, &parts.headers);
+            let inm_str = if_none_match_val.as_ref().and_then(|v| v.to_str().ok());
+            let head_only = method == Method::HEAD;
+
+            let mut out_headers = parts.headers;
+            let outcome = ec
+                .get_or_fetch(cache_key, || async {
+                    let up_resp = match dispatch_upstream(
+                        route,
+                        counters,
+                        &method,
+                        &target_pq,
+                        &mut out_headers,
+                        None,
+                        true,
+                        max_body,
+                        req_id_hdr,
+                        &request_id,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(err_resp) => {
+                            return Err(std::sync::Mutex::new(Some(err_resp)));
+                        }
+                    };
+
+                    let status = up_resp.status();
+                    if let Some(ttl) = ec.response_ttl(status, up_resp.headers()) {
+                        let content_len_ok = up_resp
+                            .headers()
+                            .get(header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .is_none_or(|n| n <= ec.max_body_bytes);
+
+                        if content_len_ok {
+                            let (mut resp_parts, body) = up_resp.into_parts();
+                            strip_hop_by_hop_in_place(&mut resp_parts.headers);
+                            let limited = Limited::new(body, ec.max_body_bytes);
+                            if let Ok(collected) = limited.collect().await {
+                                let body_bytes = collected.to_bytes();
+                                let stored_headers: Vec<(HeaderName, HeaderValue)> = resp_parts
+                                    .headers
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                return Ok(Arc::new(CachedResponse::new(
+                                    resp_parts.status,
+                                    stored_headers,
+                                    body_bytes,
+                                    ttl,
+                                    ec.compress,
+                                )));
+                            }
+                            return Err(std::sync::Mutex::new(Some(json_error(
+                                StatusCode::BAD_GATEWAY,
+                                "upstream_body_read_error",
+                                "Failed to read cacheable upstream response",
+                                req_id_hdr,
+                                &request_id,
+                            ))));
+                        }
+                    }
+
+                    // Uncacheable response: pass through directly without storing in Moka
+                    let client_resp = build_client_response(
+                        up_resp,
+                        req_id_hdr,
+                        &request_id,
+                        auth_outcome.as_deref(),
+                        route,
+                        rl_remaining,
+                    );
+                    Err(std::sync::Mutex::new(Some(client_resp)))
+                })
+                .await;
+
+            return match outcome {
+                Ok(EdgeCacheOutcome::Hit(entry)) => {
+                    let mut resp = build_cached_http_response(
+                        &entry,
+                        client_encoding,
+                        inm_str,
+                        head_only,
+                        req_id_hdr,
+                        &request_id,
+                        "HIT",
+                    );
+                    apply_post_headers(&mut resp, auth_outcome.as_deref(), route, rl_remaining);
+                    resp
+                }
+                Ok(EdgeCacheOutcome::Coalesced(entry)) => {
+                    let mut resp = build_cached_http_response(
+                        &entry,
+                        client_encoding,
+                        inm_str,
+                        head_only,
+                        req_id_hdr,
+                        &request_id,
+                        "COALESCED",
+                    );
+                    apply_post_headers(&mut resp, auth_outcome.as_deref(), route, rl_remaining);
+                    resp
+                }
+                Ok(EdgeCacheOutcome::MissCached(entry)) => {
+                    let mut resp = build_cached_http_response(
+                        &entry,
+                        client_encoding,
+                        inm_str,
+                        head_only,
+                        req_id_hdr,
+                        &request_id,
+                        "MISS",
+                    );
+                    apply_post_headers(&mut resp, auth_outcome.as_deref(), route, rl_remaining);
+                    resp
+                }
+                Err(arc_bypass) => {
+                    if let Some(resp) = arc_bypass.lock().ok().and_then(|mut g| g.take()) {
+                        resp
+                    } else {
+                        // A coalesced follower hit an uncacheable response; dispatch directly
+                        let mut fresh_headers = out_headers;
+                        match dispatch_upstream(
+                            route,
+                            counters,
+                            &method,
+                            &target_pq,
+                            &mut fresh_headers,
+                            None,
+                            true,
+                            max_body,
+                            req_id_hdr,
+                            &request_id,
+                        )
+                        .await
+                        {
+                            Ok(up_resp) => build_client_response(
+                                up_resp,
+                                req_id_hdr,
+                                &request_id,
+                                auth_outcome.as_deref(),
+                                route,
+                                rl_remaining,
+                            ),
+                            Err(err_resp) => err_resp,
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    // 6. Standard zero-copy streaming upstream proxy
+    let mut out_headers = parts.headers;
+    match dispatch_upstream(
+        route,
+        counters,
+        &method,
+        &target_pq,
+        &mut out_headers,
+        Some(incoming_body),
+        is_idempotent_empty,
+        max_body,
+        req_id_hdr,
+        &request_id,
+    )
+    .await
+    {
+        Ok(up_resp) => build_client_response(
+            up_resp,
             req_id_hdr,
             &request_id,
-        );
-    };
+            auth_outcome.as_deref(),
+            route,
+            rl_remaining,
+        ),
+        Err(err_resp) => err_resp,
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_upstream(
+    route: &CompiledRoute,
+    counters: &GatewayCounters,
+    method: &Method,
+    target_pq: &PathAndQuery,
+    out_headers: &mut HeaderMap,
+    mut body_slot: Option<Incoming>,
+    is_idempotent_empty: bool,
+    max_body: usize,
+    req_id_hdr: &HeaderName,
+    request_id: &HeaderValue,
+) -> std::result::Result<Response<Incoming>, Response<ProxyBody>> {
+    let cluster = &route.upstream;
     let timeout = route.timeout.unwrap_or(cluster.request_timeout);
     let max_attempts = if is_idempotent_empty {
         (cluster.retries + 1).min(cluster.node_count().max(1))
@@ -370,9 +560,7 @@ pub async fn proxy_request(
         1
     };
 
-    let mut body_slot: Option<Incoming> = Some(incoming_body);
     let mut excluded_idx: Option<usize> = None;
-    let mut out_headers = parts.headers;
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
@@ -388,38 +576,38 @@ pub async fn proxy_request(
                     "upstream_overloaded",
                     "Upstream PHP worker pool is currently saturated; retry shortly",
                     req_id_hdr,
-                    &request_id,
+                    request_id,
                 );
                 resp.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                return resp;
+                return Err(resp);
             }
             PickOutcome::Unavailable => {
                 counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                return json_error(
+                return Err(json_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "no_healthy_upstream",
                     "All upstream instances are currently draining or unhealthy",
                     req_id_hdr,
-                    &request_id,
-                );
+                    request_id,
+                ));
             }
         };
 
         let _node_guard = node.enter_request();
         let started = Instant::now();
 
-        let uri = match build_upstream_uri(&node.authority, &target_pq) {
+        let uri = match build_upstream_uri(&node.authority, target_pq) {
             Ok(u) => u,
             Err(e) => {
                 counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                return json_error(
+                return Err(json_error(
                     StatusCode::BAD_GATEWAY,
                     "invalid_upstream_uri",
                     &format!("Failed to build upstream URI: {e}"),
                     req_id_hdr,
-                    &request_id,
-                );
+                    request_id,
+                ));
             }
         };
 
@@ -435,9 +623,8 @@ pub async fn proxy_request(
         *up_req.method_mut() = method.clone();
         *up_req.uri_mut() = uri;
 
-        // Avoid HeaderMap::clone() on the final (or only) attempt!
         if attempt + 1 == max_attempts {
-            *up_req.headers_mut() = std::mem::take(&mut out_headers);
+            *up_req.headers_mut() = std::mem::take(out_headers);
         } else {
             *up_req.headers_mut() = out_headers.clone();
         }
@@ -464,84 +651,18 @@ pub async fn proxy_request(
                 }
                 node.record_success(started.elapsed());
                 counters.proxied_requests.fetch_add(1, Ordering::Relaxed);
-
-                // If route has edge caching enabled and response is cacheable, buffer up to
-                // `max_body_bytes` and populate Moka cache (serving zstd/gzip + ETag 304!)
-                if let Some((ec, cache_key)) = edge_cache_ctx {
-                    if let Some(ttl) = ec.response_ttl(status, up_resp.headers()) {
-                        let content_len_ok = up_resp
-                            .headers()
-                            .get(header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<usize>().ok())
-                            .is_none_or(|n| n <= ec.max_body_bytes);
-
-                        if content_len_ok {
-                            let (mut resp_parts, body) = up_resp.into_parts();
-                            strip_hop_by_hop_in_place(&mut resp_parts.headers);
-                            let limited = Limited::new(body, ec.max_body_bytes);
-                            if let Ok(collected) = limited.collect().await {
-                                let body_bytes = collected.to_bytes();
-                                let stored_headers: Vec<(HeaderName, HeaderValue)> = resp_parts
-                                    .headers
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .collect();
-                                let entry = Arc::new(CachedResponse::new(
-                                    resp_parts.status,
-                                    stored_headers,
-                                    body_bytes,
-                                    ttl,
-                                    ec.compress,
-                                ));
-                                ec.insert(cache_key, Arc::clone(&entry)).await;
-                                let mut resp = build_cached_http_response(
-                                    &entry,
-                                    client_encoding,
-                                    if_none_match.as_deref(),
-                                    method == Method::HEAD,
-                                    req_id_hdr,
-                                    &request_id,
-                                    "MISS",
-                                );
-                                apply_post_headers(
-                                    &mut resp,
-                                    auth_outcome.as_deref(),
-                                    route,
-                                    rl_remaining,
-                                );
-                                return resp;
-                            }
-                            return json_error(
-                                StatusCode::BAD_GATEWAY,
-                                "upstream_body_read_error",
-                                "Failed to read cacheable upstream response",
-                                req_id_hdr,
-                                &request_id,
-                            );
-                        }
-                    }
-                }
-
-                return build_client_response(
-                    up_resp,
-                    req_id_hdr,
-                    &request_id,
-                    auth_outcome.as_deref(),
-                    route,
-                    rl_remaining,
-                );
+                return Ok(up_resp);
             }
             Ok(Err(err)) => {
                 if is_body_limit_error(&err) {
                     counters.body_too_large.fetch_add(1, Ordering::Relaxed);
-                    return json_error(
+                    return Err(json_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "payload_too_large",
                         "Streaming request body exceeded gateway limit",
                         req_id_hdr,
-                        &request_id,
-                    );
+                        request_id,
+                    ));
                 }
 
                 node.record_error(&cluster.circuit_breaker);
@@ -557,13 +678,13 @@ pub async fn proxy_request(
                     continue;
                 }
                 counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                return json_error(
+                return Err(json_error(
                     StatusCode::BAD_GATEWAY,
                     "upstream_error",
                     "Upstream service unavailable",
                     req_id_hdr,
-                    &request_id,
-                );
+                    request_id,
+                ));
             }
             Err(_) => {
                 node.record_error(&cluster.circuit_breaker);
@@ -574,25 +695,25 @@ pub async fn proxy_request(
                     timeout_ms = timeout.as_millis() as u64,
                     "Upstream request timed out"
                 );
-                return json_error(
+                return Err(json_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream_timeout",
                     "Upstream service timed out",
                     req_id_hdr,
-                    &request_id,
-                );
+                    request_id,
+                ));
             }
         }
     }
 
     counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
-    json_error(
+    Err(json_error(
         StatusCode::BAD_GATEWAY,
         "upstream_exhausted",
         "All upstream attempts failed",
         req_id_hdr,
-        &request_id,
-    )
+        request_id,
+    ))
 }
 
 fn build_client_response(
@@ -630,9 +751,7 @@ fn apply_post_headers(
         headers.insert(k.clone(), v.clone());
     }
     if let Some(rem) = rl_remaining {
-        if let Ok(val) = HeaderValue::from_str(&rem.to_string()) {
-            headers.insert("x-ratelimit-remaining", val);
-        }
+        headers.insert("x-ratelimit-remaining", u64_to_header_value(rem as u64));
     }
 }
 
@@ -640,6 +759,7 @@ fn apply_post_headers(
 fn sanitize_and_forward_headers_in_place(
     headers: &mut HeaderMap,
     remote_ip: &str,
+    remote_ip_header: &HeaderValue,
     request_id: &HeaderValue,
     request_id_header: &HeaderName,
     trust_forwarded: bool,
@@ -652,25 +772,26 @@ fn sanitize_and_forward_headers_in_place(
     }
 
     if !trust_forwarded || !headers.contains_key("x-real-ip") {
-        if let Ok(ip_val) = HeaderValue::from_str(remote_ip) {
-            headers.insert("x-real-ip", ip_val);
-        }
+        headers.insert("x-real-ip", remote_ip_header.clone());
     }
 
-    let xff_val = if trust_forwarded {
+    if trust_forwarded {
         match headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty())
         {
-            Some(prev) => HeaderValue::from_str(&format!("{prev}, {remote_ip}")).ok(),
-            None => HeaderValue::from_str(remote_ip).ok(),
+            Some(prev) => {
+                if let Ok(v) = HeaderValue::from_str(&format!("{prev}, {remote_ip}")) {
+                    headers.insert("x-forwarded-for", v);
+                }
+            }
+            None => {
+                headers.insert("x-forwarded-for", remote_ip_header.clone());
+            }
         }
     } else {
-        HeaderValue::from_str(remote_ip).ok()
-    };
-    if let Some(v) = xff_val {
-        headers.insert("x-forwarded-for", v);
+        headers.insert("x-forwarded-for", remote_ip_header.clone());
     }
 
     if !trust_forwarded || !headers.contains_key("x-forwarded-proto") {
@@ -683,7 +804,6 @@ fn sanitize_and_forward_headers_in_place(
 /// Removes RFC 9110 hop-by-hop headers in-place with zero `HashSet` or `HeaderMap` allocation
 /// on the common path.
 fn strip_hop_by_hop_in_place(headers: &mut HeaderMap) {
-    // Only parse custom `Connection: foo, bar` tokens if the Connection header is present
     if headers.contains_key(header::CONNECTION) {
         let mut custom_tokens: Vec<HeaderName> = Vec::new();
         for val in headers.get_all(header::CONNECTION) {

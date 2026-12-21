@@ -1,49 +1,148 @@
-use crate::config::{RateLimitConfig, RouteConfig};
-use anyhow::Result;
+use crate::auth::{AuthRegistry, CompiledAuthPolicy};
+use crate::cache::{EdgeCacheRegistry, RouteEdgeCache};
+use crate::config::RouteConfig;
+use crate::ratelimit::{RateLimiterRegistry, RouteRateLimiter};
+use crate::upstream::{UpstreamCluster, UpstreamRegistry};
+use anyhow::{anyhow, Result};
 use http::header::{HeaderName, HeaderValue};
 use http::Method;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+const BIT_GET: u16 = 1 << 0;
+const BIT_POST: u16 = 1 << 1;
+const BIT_PUT: u16 = 1 << 2;
+const BIT_PATCH: u16 = 1 << 3;
+const BIT_DELETE: u16 = 1 << 4;
+const BIT_HEAD: u16 = 1 << 5;
+const BIT_OPTIONS: u16 = 1 << 6;
+const BIT_ANY: u16 = u16::MAX;
+
+/// Single-instruction HTTP method matcher using a `u16` bitmask for standard methods.
 #[derive(Debug, Clone)]
+pub struct MethodMask {
+    bits: u16,
+    custom: Vec<Method>,
+}
+
+impl MethodMask {
+    fn from_methods(methods: &[Method]) -> Self {
+        if methods.is_empty() {
+            return Self {
+                bits: BIT_ANY,
+                custom: Vec::new(),
+            };
+        }
+        let mut bits = 0u16;
+        let mut custom = Vec::new();
+        for m in methods {
+            match method_bit(m) {
+                Some(b) => bits |= b,
+                None => custom.push(m.clone()),
+            }
+        }
+        Self { bits, custom }
+    }
+
+    #[inline]
+    pub fn is_wildcard(&self) -> bool {
+        self.bits == BIT_ANY
+    }
+
+    #[inline]
+    pub fn matches(&self, method: &Method) -> bool {
+        if self.bits == BIT_ANY {
+            return true;
+        }
+        if let Some(b) = method_bit(method) {
+            (self.bits & b) != 0
+        } else {
+            self.custom.contains(method)
+        }
+    }
+}
+
+#[inline]
+fn method_bit(m: &Method) -> Option<u16> {
+    match *m {
+        Method::GET => Some(BIT_GET),
+        Method::POST => Some(BIT_POST),
+        Method::PUT => Some(BIT_PUT),
+        Method::PATCH => Some(BIT_PATCH),
+        Method::DELETE => Some(BIT_DELETE),
+        Method::HEAD => Some(BIT_HEAD),
+        Method::OPTIONS => Some(BIT_OPTIONS),
+        _ => None,
+    }
+}
+
+/// Pre-linked route entry holding direct `Arc` handles to its upstream cluster, auth policy,
+/// GCRA rate limiter, and edge response cache — zero `HashMap` lookups on the hot path.
 pub struct CompiledRoute {
     pub index: usize,
     pub name: String,
-    pub matcher: RouteMatcher,
-    pub methods: Vec<Method>,
-    pub upstream: String,
-    pub auth: Option<String>,
+    pub methods: MethodMask,
+    pub upstream: Arc<UpstreamCluster>,
+    pub auth: Option<Arc<CompiledAuthPolicy>>,
+    pub rate_limiter: Option<Arc<RouteRateLimiter>>,
+    pub edge_cache: Option<Arc<RouteEdgeCache>>,
     pub strip_prefix: Option<String>,
     pub timeout: Option<Duration>,
-    pub rate_limit: Option<RateLimitConfig>,
     pub add_request_headers: Vec<(HeaderName, HeaderValue)>,
     pub add_response_headers: Vec<(HeaderName, HeaderValue)>,
+    requires_trailing_slash: bool,
+    prefix_len: usize,
 }
 
-#[derive(Debug, Clone)]
-pub enum RouteMatcher {
-    Exact(String),
-    Prefix(String),
+#[derive(Default)]
+struct PrefixNode {
+    routes: Vec<CompiledRoute>,
+    children: HashMap<Box<str>, PrefixNode>,
 }
 
-#[derive(Debug)]
+/// O(1) exact-match + O(path-depth) segment Radix Trie router.
 pub struct Router {
-    exact_routes: HashMap<String, Vec<CompiledRoute>>,
-    prefix_routes: Vec<CompiledRoute>,
+    exact_routes: HashMap<Box<str>, Vec<CompiledRoute>>,
+    prefix_root: PrefixNode,
 }
 
 impl Router {
-    pub fn compile(routes: &[RouteConfig]) -> Result<Self> {
-        let mut exact_routes: HashMap<String, Vec<CompiledRoute>> = HashMap::new();
-        let mut prefix_routes: Vec<CompiledRoute> = Vec::new();
+    pub fn compile(
+        routes: &[RouteConfig],
+        upstreams: &UpstreamRegistry,
+        auth_registry: &AuthRegistry,
+        rate_limiters: &RateLimiterRegistry,
+        edge_caches: &EdgeCacheRegistry,
+    ) -> Result<Self> {
+        let mut exact_routes: HashMap<Box<str>, Vec<CompiledRoute>> = HashMap::new();
+        let mut prefix_root = PrefixNode::default();
 
         for (index, cfg) in routes.iter().enumerate() {
-            let methods: Vec<Method> = cfg
+            let parsed_methods: Vec<Method> = cfg
                 .methods
                 .iter()
                 .map(|m| Method::from_str(m))
                 .collect::<std::result::Result<_, _>>()?;
+            let methods = MethodMask::from_methods(&parsed_methods);
+
+            let upstream = upstreams.get(&cfg.upstream).cloned().ok_or_else(|| {
+                anyhow!(
+                    "Route #{index} references unknown upstream '{}'",
+                    cfg.upstream
+                )
+            })?;
+
+            let auth = match &cfg.auth {
+                Some(name) => Some(auth_registry.get(name).cloned().ok_or_else(|| {
+                    anyhow!("Route #{index} references unknown auth policy '{name}'")
+                })?),
+                None => None,
+            };
+
+            let rate_limiter = rate_limiters.get(index).cloned();
+            let edge_cache = edge_caches.get(index).cloned();
 
             let add_request_headers = cfg
                 .add_request_headers
@@ -57,104 +156,133 @@ impl Router {
                 .map(|(k, v)| Ok((HeaderName::from_str(k)?, HeaderValue::from_str(v)?)))
                 .collect::<Result<Vec<_>>>()?;
 
-            let (matcher, default_name) = if let Some(exact) = &cfg.exact {
-                (RouteMatcher::Exact(exact.clone()), format!("exact:{exact}"))
+            if let Some(exact) = &cfg.exact {
+                let compiled = CompiledRoute {
+                    index,
+                    name: cfg.name.clone().unwrap_or_else(|| format!("exact:{exact}")),
+                    methods,
+                    upstream,
+                    auth,
+                    rate_limiter,
+                    edge_cache,
+                    strip_prefix: cfg.strip_prefix.clone(),
+                    timeout: cfg.timeout_ms.map(Duration::from_millis),
+                    add_request_headers,
+                    add_response_headers,
+                    requires_trailing_slash: false,
+                    prefix_len: exact.len(),
+                };
+                let entry = exact_routes.entry(exact.as_str().into()).or_default();
+                entry.push(compiled);
+                sort_route_candidates(entry);
             } else if let Some(prefix) = &cfg.prefix {
-                (
-                    RouteMatcher::Prefix(prefix.clone()),
-                    format!("prefix:{prefix}"),
-                )
+                let requires_trailing_slash = prefix.len() > 1 && prefix.ends_with('/');
+                let compiled = CompiledRoute {
+                    index,
+                    name: cfg
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("prefix:{prefix}")),
+                    methods,
+                    upstream,
+                    auth,
+                    rate_limiter,
+                    edge_cache,
+                    strip_prefix: cfg.strip_prefix.clone(),
+                    timeout: cfg.timeout_ms.map(Duration::from_millis),
+                    add_request_headers,
+                    add_response_headers,
+                    requires_trailing_slash,
+                    prefix_len: prefix.len(),
+                };
+
+                let mut node = &mut prefix_root;
+                let trimmed = prefix.trim_matches('/');
+                if !trimmed.is_empty() {
+                    for seg in trimmed.split('/') {
+                        node = node.children.entry(seg.into()).or_default();
+                    }
+                }
+                node.routes.push(compiled);
+                sort_route_candidates(&mut node.routes);
             } else {
                 unreachable!("validated route must have exact or prefix");
-            };
-
-            let compiled = CompiledRoute {
-                index,
-                name: cfg.name.clone().unwrap_or(default_name),
-                matcher,
-                methods,
-                upstream: cfg.upstream.clone(),
-                auth: cfg.auth.clone(),
-                strip_prefix: cfg.strip_prefix.clone(),
-                timeout: cfg.timeout_ms.map(Duration::from_millis),
-                rate_limit: cfg.rate_limit.clone(),
-                add_request_headers,
-                add_response_headers,
-            };
-
-            match &compiled.matcher {
-                RouteMatcher::Exact(path) => {
-                    exact_routes.entry(path.clone()).or_default().push(compiled);
-                }
-                RouteMatcher::Prefix(_) => {
-                    prefix_routes.push(compiled);
-                }
             }
         }
 
-        // Longest prefix wins (matching Nginx `location ^~` precedence), with
-        // method-specific routes ordered ahead of wildcard-method routes of equal length.
-        prefix_routes.sort_by(|a, b| {
-            let len_a = match &a.matcher {
-                RouteMatcher::Prefix(p) => p.len(),
-                _ => 0,
-            };
-            let len_b = match &b.matcher {
-                RouteMatcher::Prefix(p) => p.len(),
-                _ => 0,
-            };
-            len_b
-                .cmp(&len_a)
-                .then_with(|| b.methods.is_empty().cmp(&a.methods.is_empty()).reverse())
-                .then_with(|| a.index.cmp(&b.index))
-        });
-
         Ok(Self {
             exact_routes,
-            prefix_routes,
+            prefix_root,
         })
     }
 
     #[inline]
     pub fn match_request(&self, method: &Method, path: &str) -> Option<&CompiledRoute> {
-        // 1. Exact matches always take highest precedence (Nginx `location =`)
+        // 1. O(1) exact match lookup (highest precedence, matching Nginx `location =`)
         if let Some(candidates) = self.exact_routes.get(path) {
             for route in candidates {
-                if route.methods.is_empty() || route.methods.contains(method) {
+                if route.methods.matches(method) {
                     return Some(route);
                 }
             }
         }
 
-        // 2. Longest segment-aware prefix match
-        for route in &self.prefix_routes {
-            if let RouteMatcher::Prefix(prefix) = &route.matcher {
-                if prefix_matches(path, prefix)
-                    && (route.methods.is_empty() || route.methods.contains(method))
-                {
-                    return Some(route);
+        // 2. O(path-depth) segment Radix Trie longest-prefix match
+        let mut best: Option<&CompiledRoute> = None;
+        let mut node = &self.prefix_root;
+
+        if !node.routes.is_empty() && path.starts_with('/') {
+            if let Some(r) = pick_matching(&node.routes, method, path) {
+                best = Some(r);
+            }
+        }
+
+        let trimmed = path.strip_prefix('/').unwrap_or(path);
+        if !trimmed.is_empty() {
+            for seg in trimmed.split('/') {
+                if seg.is_empty() {
+                    break;
+                }
+                let Some(next) = node.children.get(seg) else {
+                    break;
+                };
+                node = next;
+                if !node.routes.is_empty() {
+                    if let Some(r) = pick_matching(&node.routes, method, path) {
+                        best = Some(r);
+                    }
                 }
             }
         }
 
-        None
+        best
     }
 }
 
 #[inline]
-fn prefix_matches(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return path.starts_with('/');
+fn pick_matching<'a>(
+    candidates: &'a [CompiledRoute],
+    method: &Method,
+    path: &str,
+) -> Option<&'a CompiledRoute> {
+    for route in candidates {
+        if route.requires_trailing_slash && path.len() < route.prefix_len {
+            continue;
+        }
+        if route.methods.matches(method) {
+            return Some(route);
+        }
     }
-    if !path.starts_with(prefix) {
-        return false;
-    }
-    if path.len() == prefix.len() || prefix.ends_with('/') {
-        return true;
-    }
-    // Segment boundary check: `/api/v1/vehicles` matches `/api/v1/vehicles/123`
-    // without accidentally matching `/api/v1/vehicles_other`.
-    path.as_bytes()[prefix.len()] == b'/'
+    None
+}
+
+fn sort_route_candidates(routes: &mut [CompiledRoute]) {
+    routes.sort_by(|a, b| {
+        b.prefix_len
+            .cmp(&a.prefix_len)
+            .then_with(|| a.methods.is_wildcard().cmp(&b.methods.is_wildcard()))
+            .then_with(|| a.index.cmp(&b.index))
+    });
 }
 
 #[cfg(test)]
@@ -186,11 +314,20 @@ mod tests {
             name = "orders-public"
             prefix = "/api/v1/orders/public"
             upstream = "auth"
+
+            [[routes]]
+            name = "auth-trailing"
+            prefix = "/api/v1/auth/"
+            upstream = "auth"
         "#,
         )
         .unwrap();
 
-        let router = Router::compile(&cfg.routes).unwrap();
+        let upstreams = UpstreamRegistry::build(&cfg.upstreams).unwrap();
+        let auth = AuthRegistry::build(&cfg.auth).unwrap();
+        let rls = RateLimiterRegistry::build(&cfg.routes);
+        let ecs = EdgeCacheRegistry::build(&cfg.routes);
+        let router = Router::compile(&cfg.routes, &upstreams, &auth, &rls, &ecs).unwrap();
 
         assert_eq!(
             router
@@ -220,6 +357,15 @@ mod tests {
                 .name,
             "orders-protected"
         );
+        assert_eq!(
+            router
+                .match_request(&Method::GET, "/api/v1/auth/login")
+                .unwrap()
+                .name,
+            "auth-trailing"
+        );
+        // Trailing-slash prefix `/api/v1/auth/` does not match `/api/v1/auth`
+        assert!(router.match_request(&Method::GET, "/api/v1/auth").is_none());
         // Segment boundary protection
         assert!(router
             .match_request(&Method::GET, "/api/v1/orders_other")

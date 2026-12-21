@@ -1,5 +1,6 @@
 use crate::body::ProxyBody;
 use crate::config::{RouteCacheConfig, RouteConfig};
+use crate::util::u64_to_header_value;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -8,9 +9,10 @@ use http::{Method, Response, StatusCode};
 use moka::future::Cache;
 use moka::Expiry;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,12 @@ pub enum ClientEncoding {
     Identity,
     Gzip,
     Zstd,
+}
+
+pub enum EdgeCacheOutcome {
+    Hit(Arc<CachedResponse>),
+    Coalesced(Arc<CachedResponse>),
+    MissCached(Arc<CachedResponse>),
 }
 
 pub struct CachedResponse {
@@ -117,6 +125,7 @@ pub struct RouteEdgeCache {
     pub compress: bool,
     cache: Cache<[u8; 32], Arc<CachedResponse>>,
     pub hits: AtomicU64,
+    pub coalesced_hits: AtomicU64,
     pub misses: AtomicU64,
 }
 
@@ -139,6 +148,7 @@ impl RouteEdgeCache {
             compress: cfg.compress,
             cache,
             hits: AtomicU64::new(0),
+            coalesced_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
@@ -191,19 +201,51 @@ impl RouteEdgeCache {
         *hasher.finalize().as_bytes()
     }
 
-    #[inline]
-    pub async fn get(&self, key: &[u8; 32]) -> Option<Arc<CachedResponse>> {
-        let res = self.cache.get(key).await;
-        if res.is_some() {
+    /// Singleflight cache lookup: returns warm RAM HIT immediately, or coalesces concurrent
+    /// misses for the exact same cache key into a single upstream OxidePHP call.
+    pub async fn get_or_fetch<F, Fut>(
+        &self,
+        key: [u8; 32],
+        fetch_fn: F,
+    ) -> std::result::Result<EdgeCacheOutcome, Arc<std::sync::Mutex<Option<Response<ProxyBody>>>>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = std::result::Result<
+                Arc<CachedResponse>,
+                std::sync::Mutex<Option<Response<ProxyBody>>>,
+            >,
+        >,
+    {
+        if let Some(entry) = self.cache.get(&key).await {
             self.hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(EdgeCacheOutcome::Hit(entry));
         }
-        res
-    }
 
-    pub async fn insert(&self, key: [u8; 32], entry: Arc<CachedResponse>) {
-        self.cache.insert(key, entry).await;
+        let did_fetch = AtomicBool::new(false);
+        let res = self
+            .cache
+            .try_get_with(key, async {
+                did_fetch.store(true, Ordering::Relaxed);
+                fetch_fn().await
+            })
+            .await;
+
+        match res {
+            Ok(entry) => {
+                if did_fetch.load(Ordering::Relaxed) {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    Ok(EdgeCacheOutcome::MissCached(entry))
+                } else {
+                    self.coalesced_hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(EdgeCacheOutcome::Coalesced(entry))
+                }
+            }
+            Err(arc_bypass) => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                Err(arc_bypass)
+            }
+        }
     }
 
     pub fn purge(&self) {
@@ -353,9 +395,10 @@ pub fn build_cached_http_response(
             headers.insert(header::ETAG, etag.clone());
         }
     }
-    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, cl);
-    }
+    headers.insert(
+        header::CONTENT_LENGTH,
+        u64_to_header_value(content_len as u64),
+    );
     headers.insert(request_id_header.clone(), request_id.clone());
     headers.insert("x-gateway-cache", HeaderValue::from_static(cache_status));
     resp
@@ -387,14 +430,16 @@ impl EdgeCacheRegistry {
         }
     }
 
-    pub fn totals(&self) -> (u64, u64) {
+    pub fn totals(&self) -> (u64, u64, u64) {
         let mut hits = 0u64;
+        let mut coalesced = 0u64;
         let mut misses = 0u64;
         for c in self.caches.values() {
             hits += c.hits.load(Ordering::Relaxed);
+            coalesced += c.coalesced_hits.load(Ordering::Relaxed);
             misses += c.misses.load(Ordering::Relaxed);
         }
-        (hits, misses)
+        (hits, coalesced, misses)
     }
 }
 

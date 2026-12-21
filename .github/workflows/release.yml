@@ -66,6 +66,7 @@ jobs:
           target: runtime
           platforms: ${{ matrix.platform }}
           build-args: |
+            ENABLE_PGO=1
             CARGO_LTO=fat
             CARGO_CGU=1
           labels: |
