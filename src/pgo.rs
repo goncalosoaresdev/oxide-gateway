@@ -135,16 +135,27 @@ pub async fn run_pgo_training() -> Result<()> {
 
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
-    let client: Client<HttpConnector, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build(connector);
+    let h1_client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(connector.clone());
+    let h2_client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new())
+        .http2_only(true)
+        .build(connector);
 
-    // Concurrent training burst exercising all hot paths (~2,400 requests across 8 workers)
+    let post_payload = Bytes::from_static(br#"{"sku":"oxide-1","qty":3,"tenant":"t-1"}"#);
+
+    // Concurrent training burst (~12,000 requests across 8 workers) weighted toward real
+    // production hot paths: proxied GET/POST over inbound HTTP/1.1 & HTTP/2, auth cache hits,
+    // auto X-Request-Id generation, edge cache HIT (zstd/gzip), and /healthz.
     let mut workers = Vec::new();
     for worker_id in 0..8usize {
-        let c = client.clone();
+        let c1 = h1_client.clone();
+        let c2 = h2_client.clone();
+        let post_body = post_payload.clone();
         workers.push(tokio::spawn(async move {
-            for i in 0..300usize {
-                let req = match i % 4 {
+            for i in 0..1500usize {
+                let use_h2 = (i & 3) == 3;
+                let client = if use_h2 { &c2 } else { &c1 };
+                let req = match i % 10 {
                     0 => Request::builder()
                         .method(Method::GET)
                         .uri(format!("http://{pub_addr}/healthz"))
@@ -172,7 +183,18 @@ pub async fn run_pgo_training() -> Result<()> {
                         .header(header::ACCEPT_ENCODING, "gzip")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
-                    _ => Request::builder()
+                    3 | 4 => Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("http://{pub_addr}/api/v1/orders/{i}"))
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer tok-{}", worker_id % 4),
+                        )
+                        .header("x-tenant-id", format!("t-{}", worker_id % 4))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(post_body.clone()))
+                        .unwrap(),
+                    5 => Request::builder()
                         .method(Method::GET)
                         .uri(format!("http://{pub_addr}/api/v1/orders/{i}"))
                         .header(
@@ -183,8 +205,18 @@ pub async fn run_pgo_training() -> Result<()> {
                         .header("x-request-id", "pgo-req-id-0001")
                         .body(Full::new(Bytes::new()))
                         .unwrap(),
+                    _ => Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("http://{pub_addr}/api/v1/orders/{i}"))
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer tok-{}", worker_id % 4),
+                        )
+                        .header("x-tenant-id", format!("t-{}", worker_id % 4))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
                 };
-                if let Ok(resp) = c.request(req).await {
+                if let Ok(resp) = client.request(req).await {
                     let _ = resp.into_body().collect().await;
                 }
             }

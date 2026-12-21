@@ -42,6 +42,7 @@ struct JwksCache {
     refresh_ttl: Duration,
     client: HyperClient,
     state: RwLock<JwksState>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 struct JwksState {
@@ -70,11 +71,12 @@ impl JwksCache {
                 fallback: None,
                 fetched_at: None,
             }),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     async fn resolve_key(&self, kid: Option<&str>) -> std::result::Result<DecodingKey, JwtError> {
-        let needs_refresh = {
+        {
             let guard = self.state.read();
             let stale = guard
                 .fetched_at
@@ -83,16 +85,24 @@ impl JwksCache {
                 if let Some(k) = lookup_in_state(&guard, kid) {
                     return Ok(k);
                 }
-                // Unknown kid: force a refresh to pick up key rotation
-                true
-            } else {
-                true
             }
-        };
-
-        if needs_refresh {
-            self.refresh().await?;
         }
+
+        // Singleflight refresh: coalesce concurrent JWKS misses/rotations into 1 upstream fetch
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.state.read();
+            let stale = guard
+                .fetched_at
+                .is_none_or(|t| t.elapsed() >= self.refresh_ttl);
+            if !stale {
+                if let Some(k) = lookup_in_state(&guard, kid) {
+                    return Ok(k);
+                }
+            }
+        }
+
+        self.refresh().await?;
 
         let guard = self.state.read();
         lookup_in_state(&guard, kid).ok_or_else(|| {
@@ -267,16 +277,16 @@ impl CompiledJwtVerifier {
             .extract_token(req_headers)
             .ok_or(JwtError::MissingToken)?;
 
-        let header = decode_header(token)
-            .map_err(|e| JwtError::InvalidToken(format!("Malformed JWT header: {e}")))?;
-
-        let key = match &self.key_source {
-            KeySource::Static(k) => k.clone(),
-            KeySource::Jwks(cache) => cache.resolve_key(header.kid.as_deref()).await?,
-        };
-
-        let token_data = decode::<Value>(token, &key, &self.validation)
-            .map_err(|e| JwtError::InvalidToken(format!("JWT validation failed: {e}")))?;
+        let token_data = match &self.key_source {
+            KeySource::Static(key) => decode::<Value>(token, key, &self.validation),
+            KeySource::Jwks(cache) => {
+                let header = decode_header(token)
+                    .map_err(|e| JwtError::InvalidToken(format!("Malformed JWT header: {e}")))?;
+                let key = cache.resolve_key(header.kid.as_deref()).await?;
+                decode::<Value>(token, &key, &self.validation)
+            }
+        }
+        .map_err(|e| JwtError::InvalidToken(format!("JWT validation failed: {e}")))?;
 
         let claims = token_data.claims;
         let remaining_ttl = compute_remaining_exp(&claims);

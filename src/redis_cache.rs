@@ -26,9 +26,18 @@ pub enum RedisLookupResult {
     Error(String),
 }
 
+enum KeySegment {
+    Literal(String),
+    TokenSha256,
+    TokenBlake3,
+    Header(HeaderName),
+    JwtClaim(String),
+}
+
 pub struct CompiledRedisAuth {
     pub url: String,
     pub key_template: String,
+    key_segments: Vec<KeySegment>,
     pub timeout: Duration,
     pub json_headers: Vec<(String, HeaderName)>,
     pub cache_header_value: HeaderValue,
@@ -55,10 +64,12 @@ impl CompiledRedisAuth {
             .collect::<Result<Vec<_>>>()?;
         let cache_header_value = HeaderValue::from_str(&cfg.cache_header_value)?;
         let token_header = HeaderName::from_str(&cfg.token_header)?;
+        let key_segments = compile_key_template(&cfg.key_template);
 
         Ok(Arc::new(Self {
             url: cfg.url.clone(),
             key_template: cfg.key_template.clone(),
+            key_segments,
             timeout: Duration::from_millis(cfg.timeout_ms.max(10)),
             json_headers,
             cache_header_value,
@@ -88,7 +99,7 @@ impl CompiledRedisAuth {
         Ok(res.clone())
     }
 
-    /// Renders `key_template` using request headers and optional verified JWT claims.
+    /// Renders pre-compiled `key_template` using request headers and optional verified JWT claims.
     /// Supported placeholders: `{token_sha256}`, `{token_blake3}`, `{header:<name>}`, `{jwt:<claim>}`.
     pub fn render_key(
         &self,
@@ -96,49 +107,31 @@ impl CompiledRedisAuth {
         jwt_claims: Option<&Value>,
     ) -> Option<String> {
         let mut out = String::with_capacity(self.key_template.len() + 64);
-        let mut rest = self.key_template.as_str();
-
-        while let Some(start) = rest.find('{') {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + 1..];
-            let end = after.find('}')?;
-            let expr = &after[..end];
-
-            match expr {
-                "token_sha256" => {
+        for seg in &self.key_segments {
+            match seg {
+                KeySegment::Literal(lit) => out.push_str(lit),
+                KeySegment::TokenSha256 => {
                     let token = extract_bearer_or_raw(req_headers, &self.token_header)?;
                     let digest = Sha256::digest(token.as_bytes());
-                    out.push_str(&hex_lower(&digest));
+                    push_hex_lower(&mut out, &digest);
                 }
-                "token_blake3" => {
+                KeySegment::TokenBlake3 => {
                     let token = extract_bearer_or_raw(req_headers, &self.token_header)?;
                     let digest = blake3::hash(token.as_bytes());
                     out.push_str(digest.to_hex().as_str());
                 }
-                _ if expr.starts_with("header:") => {
-                    let hname = &expr["header:".len()..];
-                    if let Ok(hn) = HeaderName::from_str(hname) {
-                        if let Some(val) = req_headers.get(&hn).and_then(|v| v.to_str().ok()) {
-                            out.push_str(val.trim());
-                        }
+                KeySegment::Header(hn) => {
+                    if let Some(val) = req_headers.get(hn).and_then(|v| v.to_str().ok()) {
+                        out.push_str(val.trim());
                     }
                 }
-                _ if expr.starts_with("jwt:") => {
-                    let claim = &expr["jwt:".len()..];
+                KeySegment::JwtClaim(claim) => {
                     let val = jwt_claims.and_then(|c| lookup_json_path(c, claim))?;
                     let s = json_value_to_header_string(val)?;
                     out.push_str(&s);
                 }
-                _ => {
-                    out.push('{');
-                    out.push_str(expr);
-                    out.push('}');
-                }
             }
-
-            rest = &after[end + 1..];
         }
-        out.push_str(rest);
         Some(out)
     }
 
@@ -364,12 +357,46 @@ fn extract_bearer_or_raw<'a>(headers: &'a HeaderMap, header_name: &HeaderName) -
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+fn compile_key_template(template: &str) -> Vec<KeySegment> {
+    let mut segments = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        if start > 0 {
+            segments.push(KeySegment::Literal(rest[..start].to_string()));
+        }
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            segments.push(KeySegment::Literal(rest[start..].to_string()));
+            return segments;
+        };
+        let expr = &after[..end];
+        match expr {
+            "token_sha256" => segments.push(KeySegment::TokenSha256),
+            "token_blake3" => segments.push(KeySegment::TokenBlake3),
+            _ if expr.starts_with("header:") => {
+                let hname = &expr["header:".len()..];
+                if let Ok(hn) = HeaderName::from_str(hname) {
+                    segments.push(KeySegment::Header(hn));
+                }
+            }
+            _ if expr.starts_with("jwt:") => {
+                let claim = &expr["jwt:".len()..];
+                segments.push(KeySegment::JwtClaim(claim.to_string()));
+            }
+            _ => segments.push(KeySegment::Literal(format!("{{{expr}}}"))),
+        }
+        rest = &after[end + 1..];
+    }
+    if !rest.is_empty() {
+        segments.push(KeySegment::Literal(rest.to_string()));
+    }
+    segments
+}
+
+fn push_hex_lower(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    out
 }

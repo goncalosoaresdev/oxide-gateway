@@ -8,12 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Shared-Nothing Thread-Per-Core Mode (`server.thread_per_core`)**: dedicated `current_thread` Tokio workers per vCPU with worker-local direct `h2c` `SendRequest` slots, worker-local `http1` pools, Linux multi-listener `SO_REUSEPORT` RSS distribution, and background `h2c` connection pre-warming (`prewarm_h2c`).
+- **Stale-While-Revalidate (`SWR`) & Stale-If-Error (`SIE`) Edge Caching**: supports `stale_while_revalidate_secs`, `stale_if_error_secs`, and RFC 5861 `Cache-Control` directives with singleflight background refresh (`X-Gateway-Cache: STALE` / `STALE-IF-ERROR`) and `edge_cache_stale_hits` metrics.
+- **Slow-Client Response Buffering Shield & Non-Cached Edge Compression**: opt-in per-route `buffer_response_bytes` (frees OxidePHP workers immediately) and `compress = true` (`zstd` / `gzip` via `zlib-rs`), with automatic SSE bypass and zero-failure `ProxyBody::Prefixed` streaming fallback.
+- **Unix Domain Socket (`unix://`) Upstreams**: supports `unix:///run/oxide/app.sock` for both `h2c` and `http1` (including active `/healthz` probes over UDS).
+- **Speculative Request Hedging (`hedge_after_ms`)**: races secondary upstream nodes for slow idempotent requests across multi-node clusters and cancels slower streams (`h2c` `RST_STREAM`), tracked via `hedged_requests` / `oxide_gateway_hedged_requests_total`.
+- **Opt-In OxidePHP Runtime Header Contract**: propagates `X-Oxide-Deadline-Ms` (`server.propagate_deadline`), ingests in-band `X-Oxide-Load` telemetry (<1ms steering/overload shedding), indexes `X-Oxide-Cache-Tags`, performs read-your-own-writes `X-Oxide-Purge-Tags` invalidation + surgical `POST /_oxide/cache/purge?tag=...`, and strips all internal `X-Oxide-*` headers before external clients.
 - **Auth Cache-Skip Diagnostics**: added `cache_skipped_cache_control` counter in `/_oxide/stats` & Prometheus `/metrics` plus a one-time actionable warning when an auth upstream returns `Cache-Control: no-cache` (e.g., Laravel/Symfony's default `no-cache, private`), and updated `examples/gateway.toml` with `respect_cache_control = false` guidance.
-- **OxidePHP-Aligned Edge Latency Histograms**: added lock-free `oxide_gateway_request_duration_seconds` Prometheus histograms (by `route` and `status_class`, matching OxidePHP `v0.0.4`'s exact 12 bucket boundaries) for side-by-side Grafana comparison.
+- **OxidePHP-Aligned Edge Latency Histograms**: added lock-free sharded `oxide_gateway_request_duration_seconds` Prometheus histograms (by `route` and `status_class`, matching OxidePHP `v0.0.4`'s exact 12 bucket boundaries) for side-by-side Grafana comparison.
 - **Declarative CORS (`[cors]` / `[routes.cors]`)**: answers `OPTIONS` preflights directly at the Rust edge (`204 No Content`, zero auth/PHP hops) and applies CORS headers to all responses including `4xx`/`5xx` gateway errors.
 - **Standalone Rustls TLS Termination (`[server.tls]`)**: pure-Rust TLS with ALPN `h2` + `http/1.1` negotiation and automatic `X-Forwarded-Proto: https`.
-- **Built-in Profile-Guided Optimization (PGO)** (`ENABLE_PGO=1` in `Dockerfile` and `.github/workflows/release.yml`, driven by `oxide-gateway --pgo-train`) for optimal LLVM branch layout on Hyper, Tokio, Moka, and `h2c` hot paths.
+- **Built-in Profile-Guided Optimization (PGO)** (`ENABLE_PGO=1` in `Dockerfile` and `.github/workflows/release.yml`, driven by `oxide-gateway --pgo-train`) with `x86-64-v2` / ARM64 `+lse` release target flags and tuned `mimalloc` purge settings.
 - **Edge Cache Singleflight Stampede Coalescing**: concurrent cold misses for the same GET cache key coalesce into a single upstream OxidePHP call (`X-Gateway-Cache: COALESCED` + `edge_cache_coalesced` metrics).
+
+### Changed
+- **Hot-Path Contention & Allocation Overhaul**: sharded `ShardedCounter` & 4-way sharded histograms, `IdentityBuildHasher` on Moka + `xxh3_128` edge cache keys + stack `blake3::hash`, zero-SipHash flat-slice/`FxHashMap` `Router`, Edge Cache short-circuit before request header mutation + pre-built cached response `HeaderMap`, `const HeaderName` / `StandardHeader` probes, per-second cached HMAC outcomes, worker-pinned sharded HTTP/1.1 pools, `64 KiB` HTTP/2 frames, `flate2` `zlib-rs`, boxed cold miss futures, JWKS refresh singleflight, pre-compiled Redis key templates, and keep-alive body draining on auth/health probes.
 
 ### Changed
 - **O(path-depth) Segment Radix Trie Router & Pre-Linked Routes**: replaced linear prefix scan + `Vec<Method>` with a segment trie + `u16` `MethodMask` bitmask and pre-linked `Arc` handles to upstreams, auth policies, rate limiters, and edge caches (zero `HashMap` lookups per request).

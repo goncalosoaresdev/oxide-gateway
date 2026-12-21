@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long, env = "OXIDE_GATEWAY_THREADS")]
     threads: Option<usize>,
 
+    /// Enable or disable shared-nothing Thread-Per-Core mode (overrides server.thread_per_core)
+    #[arg(long, env = "OXIDE_GATEWAY_THREAD_PER_CORE")]
+    thread_per_core: Option<bool>,
+
     /// Validate configuration file and exit without starting the server
     #[arg(long, default_value_t = false)]
     check_config: bool,
@@ -109,6 +113,9 @@ fn main() -> Result<()> {
     if let Some(admin_listen) = cli.admin_listen {
         cfg.server.admin_listen = admin_listen;
     }
+    if let Some(tpc) = cli.thread_per_core {
+        cfg.server.thread_per_core = tpc;
+    }
 
     if cli.check_config {
         println!(
@@ -125,8 +132,14 @@ fn main() -> Result<()> {
     let worker_threads = cli.threads.unwrap_or(container_cpus).max(1);
     info!(
         container_cpus,
-        worker_threads, "Configured cgroup-aware Tokio worker topology"
+        worker_threads,
+        thread_per_core = cfg.server.thread_per_core,
+        "Configured cgroup-aware Tokio worker topology"
     );
+
+    if cfg.server.thread_per_core {
+        return server::serve_thread_per_core(cfg, Some(cli.config), worker_threads);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)

@@ -1,5 +1,5 @@
 use crate::config::RateLimitConfig;
-use http::header::{HeaderMap, HeaderName};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use moka::sync::Cache;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -10,10 +10,9 @@ use std::time::{Duration, Instant};
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
-fn now_nanos() -> u64 {
-    EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
+fn instant_to_nanos(now: Instant) -> u64 {
+    let epoch = *EPOCH.get_or_init(|| now);
+    now.saturating_duration_since(epoch)
         .as_nanos()
         .min(u64::MAX as u128) as u64
 }
@@ -65,10 +64,29 @@ impl RouteRateLimiter {
     }
 
     pub fn check(&self, remote_ip: &str, headers: &HeaderMap) -> RateLimitDecision {
+        self.check_with_context(remote_ip, headers, None, None, Instant::now())
+    }
+
+    /// Evaluates GCRA rate limit reusing the caller's `Instant` (eliminates extra
+    /// `clock_gettime` syscall) and reading injected auth/route headers without requiring
+    /// prior mutation of `HeaderMap`.
+    pub fn check_with_context(
+        &self,
+        remote_ip: &str,
+        headers: &HeaderMap,
+        auth_inject: Option<&[(HeaderName, HeaderValue)]>,
+        route_add: Option<&[(HeaderName, HeaderValue)]>,
+        now_instant: Instant,
+    ) -> RateLimitDecision {
         let key_str = match &self.key_selector {
             RateLimitKey::Ip => remote_ip,
-            RateLimitKey::Header(name) => headers
-                .get(name)
+            RateLimitKey::Header(name) => route_add
+                .and_then(|list| list.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v))
+                .or_else(|| {
+                    auth_inject
+                        .and_then(|list| list.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v))
+                })
+                .or_else(|| headers.get(name))
                 .and_then(|v| v.to_str().ok())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(remote_ip),
@@ -82,7 +100,7 @@ impl RouteRateLimiter {
                 .get_with(key_str.to_string(), || Arc::new(AtomicU64::new(0)))
         };
 
-        let now = now_nanos();
+        let now = instant_to_nanos(now_instant);
         let interval = self.emission_interval_ns;
         let burst_window = self.burst_offset_ns;
 

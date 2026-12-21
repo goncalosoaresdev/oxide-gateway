@@ -72,6 +72,15 @@ pub struct ServerConfig {
     /// Optional pure-Rust Rustls TLS termination (supports ALPN `h2` & `http/1.1`)
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// Run shared-nothing Thread-Per-Core (`current_thread` Tokio per vCPU + worker-local
+    /// upstream `h2c`/`http1` pools + Linux multi-listener `SO_REUSEPORT`). Set `false`
+    /// to use work-stealing `multi_thread` Tokio (e.g., if only 1–2 inbound TCP connections exist).
+    #[serde(default = "default_thread_per_core")]
+    pub thread_per_core: bool,
+    /// Inject remaining route timeout budget as `X-Oxide-Deadline-Ms` on upstream requests
+    /// (and strip untrusted client-supplied values) so OxidePHP can cap DB/PHP execution budgets.
+    #[serde(default = "default_true")]
+    pub propagate_deadline: bool,
 }
 
 impl Default for ServerConfig {
@@ -90,6 +99,8 @@ impl Default for ServerConfig {
             expose_healthz: true,
             expose_stats_on_main: false,
             tls: None,
+            thread_per_core: default_thread_per_core(),
+            propagate_deadline: true,
         }
     }
 }
@@ -132,6 +143,13 @@ pub struct UpstreamConfig {
     pub overload_in_flight_per_worker: Option<f64>,
     #[serde(default)]
     pub retries: usize,
+    /// Optional speculative request hedging delay in ms for idempotent GET/HEAD/OPTIONS
+    /// requests across multi-node clusters (fires secondary request and cancels slower stream).
+    #[serde(default)]
+    pub hedge_after_ms: Option<u64>,
+    /// Pre-warm h2c TCP/UDS + HTTP/2 handshakes on worker startup (eliminates cold-start latency).
+    #[serde(default = "default_true")]
+    pub prewarm_h2c: bool,
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
     #[serde(default)]
@@ -324,6 +342,17 @@ pub struct RouteConfig {
     pub strip_prefix: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional per-route override for speculative request hedging delay in milliseconds
+    #[serde(default)]
+    pub hedge_after_ms: Option<u64>,
+    /// Slow-client response buffering shield: drain non-streaming upstream responses up to this
+    /// many bytes at LAN/UDS speed so PHP workers are freed immediately before dripping to clients.
+    #[serde(default)]
+    pub buffer_response_bytes: Option<usize>,
+    /// Compress eligible non-cached proxied responses at the Rust edge (`zstd` / `gzip`),
+    /// offloading compression CPU from OxidePHP workers.
+    #[serde(default)]
+    pub compress: bool,
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
     #[serde(default)]
@@ -354,6 +383,14 @@ pub struct RouteCacheConfig {
     /// Lazily compress cached responses with zstd/gzip based on `Accept-Encoding`
     #[serde(default = "default_true")]
     pub compress: bool,
+    /// Stale-While-Revalidate grace window in seconds: serve expired entry instantly while
+    /// refreshing asynchronously in the background (0 = honor upstream directive only).
+    #[serde(default)]
+    pub stale_while_revalidate_secs: u64,
+    /// Stale-If-Error grace window in seconds: serve stale cached entry if upstream returns
+    /// 5xx or times out (0 = honor upstream directive only).
+    #[serde(default)]
+    pub stale_if_error_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -395,6 +432,9 @@ fn default_request_id_header() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_thread_per_core() -> bool {
+    cfg!(unix)
 }
 fn default_connect_timeout_ms() -> u64 {
     2000
@@ -591,12 +631,26 @@ impl GatewayConfig {
                 bail!("Upstream '{name}' must specify at least one server URL");
             }
             for server in &upstream.servers {
+                if let Some(uds_path) = server.strip_prefix("unix://") {
+                    #[cfg(unix)]
+                    {
+                        if uds_path.is_empty() {
+                            bail!("Upstream '{name}' unix:// server path cannot be empty");
+                        }
+                        continue;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = uds_path;
+                        bail!("Upstream '{name}' unix:// sockets are only supported on Unix");
+                    }
+                }
                 let uri: http::Uri = server
                     .parse()
                     .with_context(|| format!("Upstream '{name}' has invalid URL '{server}'"))?;
                 if uri.scheme_str() != Some("http") {
                     bail!(
-                        "Upstream '{name}' server '{server}' must use http:// scheme (got {:?})",
+                        "Upstream '{name}' server '{server}' must use http:// or unix:// scheme (got {:?})",
                         uri.scheme_str()
                     );
                 }

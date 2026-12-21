@@ -9,7 +9,9 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use oxide_gateway::config::GatewayConfig;
-use oxide_gateway::server::{bind_listener, serve_with_listeners, GatewayState};
+use oxide_gateway::server::{
+    bind_listener, serve_tpc_with_dispatched_listener, serve_with_listeners, GatewayState,
+};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1733,4 +1735,758 @@ async fn tls_termination_sets_https_forwarded_proto() {
 
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn thread_per_core_h2c_http1_auth_and_live_reload() {
+    let (h2_addr, _h2_stop) = spawn_h2c_only_mock(|req| async move {
+        if req.uri().path() == "/api/internal/verify" {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("x-user-id", "77")
+                .header("x-tenant-id", "tpc-tenant")
+                .header("x-auth-cache", "HIT")
+                .header(header::CONTENT_LENGTH, "0")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        let user = req
+            .headers()
+            .get("x-user-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none");
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(format!(
+                r#"{{"proto":"h2c","user":"{user}","path":"{}"}}"#,
+                req.uri().path()
+            ))))
+            .unwrap()
+    })
+    .await;
+
+    let (h1_addr, _h1_stop) = spawn_http_mock(|req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(format!(
+                r#"{{"proto":"http1","path":"{}"}}"#,
+                req.uri().path()
+            ))))
+            .unwrap()
+    })
+    .await;
+
+    let cfg_toml = format!(
+        r#"
+        [server]
+        service_name = "oxide-tpc-test"
+        thread_per_core = true
+
+        [upstreams.h2_svc]
+        servers = ["http://{h2_addr}"]
+        protocol = "h2c"
+
+        [upstreams.h1_svc]
+        servers = ["http://{h1_addr}"]
+        protocol = "http1"
+
+        [auth.tpc_auth]
+        upstream = "h2_svc"
+        path = "/api/internal/verify"
+        forward_headers = ["Authorization"]
+        cache_key_headers = ["Authorization"]
+        cache_ttl_secs = 30
+        respect_cache_control = false
+        [auth.tpc_auth.copy_response_headers]
+        x-user-id = "X-User-Id"
+        x-tenant-id = "X-Tenant-Id"
+        [auth.tpc_auth.expose_response_headers]
+        x-auth-cache = "X-Auth-Cache"
+
+        [[routes]]
+        prefix = "/api/v1/h2/"
+        upstream = "h2_svc"
+        auth = "tpc_auth"
+
+        [[routes]]
+        prefix = "/api/v1/h1/"
+        upstream = "h1_svc"
+        "#
+    );
+
+    let cfg = GatewayConfig::from_toml_str(&cfg_toml).unwrap();
+    let pub_listener = bind_listener("127.0.0.1:0".parse().unwrap(), 256).unwrap();
+    let admin_listener = bind_listener("127.0.0.1:0".parse().unwrap(), 64).unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    let state = GatewayState::new(cfg, None).unwrap();
+    let state_for_reload = Arc::clone(&state);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let gw_task = tokio::spawn(async move {
+        serve_tpc_with_dispatched_listener(
+            state,
+            pub_listener,
+            Some(admin_listener),
+            shutdown_rx,
+            4,
+        )
+        .await
+        .unwrap();
+    });
+
+    // Fan out concurrent requests across all 4 thread-per-core workers on both h2c and http1
+    let mut handles = Vec::new();
+    for i in 0..32usize {
+        handles.push(tokio::spawn(async move {
+            let client = test_client();
+            let req = if i % 2 == 0 {
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{pub_addr}/api/v1/h2/item-{i}"))
+                    .header(header::AUTHORIZATION, "Bearer tpc-token")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{pub_addr}/api/v1/h1/item-{i}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            };
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body).to_string();
+            if i % 2 == 0 {
+                assert!(text.contains(r#""proto":"h2c""#), "unexpected: {text}");
+                assert!(text.contains(r#""user":"77""#), "unexpected: {text}");
+            } else {
+                assert!(text.contains(r#""proto":"http1""#), "unexpected: {text}");
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // Verify live reload swaps snapshot cleanly across all TPC workers
+    let reloaded_cfg = GatewayConfig::from_toml_str(&cfg_toml).unwrap();
+    state_for_reload.reload_config(reloaded_cfg).unwrap();
+
+    let client = test_client();
+    let resp = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{pub_addr}/api/v1/h2/after-reload"))
+                .header(header::AUTHORIZATION, "Bearer tpc-token")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Verify admin stats reflects requests across all TPC workers
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(stats_json["proxied_requests"].as_u64().unwrap() >= 33);
+
+    let _ = shutdown_tx.send(true);
+    gw_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn edge_cache_swr_and_stale_if_error() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let fail_upstream = Arc::new(AtomicBool::new(false));
+    let v_clone = Arc::clone(&version);
+    let f_clone = Arc::clone(&fail_upstream);
+
+    let (up_addr, _up_stop) = spawn_http_mock(move |req| {
+        let v = Arc::clone(&v_clone);
+        let fail = Arc::clone(&f_clone);
+        async move {
+            if fail.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(br#"{"error":"boom"}"#)))
+                    .unwrap();
+            }
+            let cur = v.load(Ordering::SeqCst);
+            let cc = if req.uri().path().contains("/sie") {
+                "public, max-age=1, stale-if-error=30"
+            } else {
+                "public, max-age=1, stale-while-revalidate=30"
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, cc)
+                .body(Full::new(Bytes::from(format!(r#"{{"v":{cur}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.app]
+        servers = ["http://{up_addr}"]
+
+        [[routes]]
+        prefix = "/api/v1/swr"
+        upstream = "app"
+        [routes.cache]
+        ttl_secs = 1
+        stale_while_revalidate_secs = 30
+        stale_if_error_secs = 30
+        compress = false
+
+        [[routes]]
+        prefix = "/api/v1/sie"
+        upstream = "app"
+        [routes.cache]
+        ttl_secs = 1
+        stale_while_revalidate_secs = 0
+        stale_if_error_secs = 30
+        compress = false
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // 1. SWR: MISS -> v1, wait > 1s, bump upstream to v2, get instant STALE (v1) + bg refresh -> v2!
+    let r1 = client
+        .get(format!("http://{pub_addr}/api/v1/swr").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r1.headers().get("x-gateway-cache").unwrap(), "MISS");
+    let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b1[..], br#"{"v":1}"#);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    version.store(2, Ordering::SeqCst);
+
+    let r2 = client
+        .get(format!("http://{pub_addr}/api/v1/swr").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-gateway-cache").unwrap(), "STALE");
+    let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b2[..], br#"{"v":1}"#);
+
+    // Wait briefly for the background SWR refresh to populate v2
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r3 = client
+        .get(format!("http://{pub_addr}/api/v1/swr").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r3.headers().get("x-gateway-cache").unwrap(), "HIT");
+    let b3 = r3.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b3[..], br#"{"v":2}"#);
+
+    // 2. SIE: populate /sie with v2, wait > 1s, break upstream with 500 -> served STALE-IF-ERROR!
+    let s1 = client
+        .get(format!("http://{pub_addr}/api/v1/sie").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(s1.headers().get("x-gateway-cache").unwrap(), "MISS");
+    let _ = s1.into_body().collect().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    fail_upstream.store(true, Ordering::SeqCst);
+
+    let s2 = client
+        .get(format!("http://{pub_addr}/api/v1/sie").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(s2.status(), StatusCode::OK);
+    assert_eq!(
+        s2.headers().get("x-gateway-cache").unwrap(),
+        "STALE-IF-ERROR"
+    );
+    let sb2 = s2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&sb2[..], br#"{"v":2}"#);
+
+    // Verify stale hits counter is reported in /_oxide/stats
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(stats["edge_cache_stale_hits"].as_u64().unwrap() >= 2);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn slow_client_buffer_shield_and_proxied_compression() {
+    let big_json = serde_json::to_vec(&serde_json::json!({
+        "items": (0..64).map(|i| format!("oxide-buffered-payload-item-{i:04}")).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let big_bytes = Bytes::from(big_json.clone());
+
+    let (up_addr, _up_stop) = spawn_http_mock(move |req| {
+        let body = big_bytes.clone();
+        async move {
+            if req.uri().path().ends_with("/sse") {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Full::new(Bytes::from_static(b"data: hello\n\n")))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body.len().to_string())
+                .body(Full::new(body))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.app]
+        servers = ["http://{up_addr}"]
+
+        [[routes]]
+        prefix = "/api/v1/buffered"
+        upstream = "app"
+        buffer_response_bytes = 524288
+        compress = true
+        "#
+    );
+
+    let (pub_addr, _admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // 1. Proxied non-cached JSON compressed with zstd at the Rust edge
+    let resp = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{pub_addr}/api/v1/buffered/list"))
+                .header(header::ACCEPT_ENCODING, "zstd, gzip")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "zstd"
+    );
+    assert!(resp.headers().contains_key(header::VARY));
+    let compressed = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(compressed.len() < big_json.len());
+    let decoded = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
+    assert_eq!(decoded, big_json);
+
+    // 2. SSE bypasses buffering & compression cleanly
+    let sse_resp = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{pub_addr}/api/v1/buffered/sse"))
+                .header(header::ACCEPT_ENCODING, "zstd, gzip")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(sse_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    let sse_body = sse_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&sse_body[..], b"data: hello\n\n");
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_domain_socket_h2c_and_http1_upstreams() {
+    let tmp_dir = std::env::temp_dir().join(format!("oxide-gw-uds-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let h2_sock = tmp_dir.join("h2c.sock");
+    let h1_sock = tmp_dir.join("h1.sock");
+    let _ = std::fs::remove_file(&h2_sock);
+    let _ = std::fs::remove_file(&h1_sock);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    // Spawn UDS h2c mock upstream
+    let h2_listener = tokio::net::UnixListener::bind(&h2_sock).unwrap();
+    let mut h2_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let builder = Arc::new(Http2Builder::new(TokioExecutor::new()));
+        loop {
+            tokio::select! {
+                _ = h2_stop.changed() => break,
+                accepted = h2_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let b = Arc::clone(&builder);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let body = format!(r#"{{"transport":"uds-h2c","path":"{}"}}"#, req.uri().path());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = b.serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    // Spawn UDS HTTP/1.1 mock upstream
+    let h1_listener = tokio::net::UnixListener::bind(&h1_sock).unwrap();
+    let mut h1_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let builder = Arc::new(AutoBuilder::new(TokioExecutor::new()));
+        loop {
+            tokio::select! {
+                _ = h1_stop.changed() => break,
+                accepted = h1_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let b = Arc::clone(&builder);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let body = format!(r#"{{"transport":"uds-h1","path":"{}"}}"#, req.uri().path());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = b.serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let cfg = format!(
+        r#"
+        [upstreams.uds_h2]
+        servers = ["unix://{}"]
+        protocol = "h2c"
+
+        [upstreams.uds_h1]
+        servers = ["unix://{}"]
+        protocol = "http1"
+
+        [[routes]]
+        prefix = "/api/v1/uds-h2/"
+        upstream = "uds_h2"
+
+        [[routes]]
+        prefix = "/api/v1/uds-h1/"
+        upstream = "uds_h1"
+        "#,
+        h2_sock.display(),
+        h1_sock.display()
+    );
+
+    let (pub_addr, _admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    for i in 0..4 {
+        let r_h2 = client
+            .get(
+                format!("http://{pub_addr}/api/v1/uds-h2/ping/{i}")
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_h2.status(), StatusCode::OK);
+        let b_h2 = r_h2.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&b_h2).contains("uds-h2c"));
+
+        let r_h1 = client
+            .get(
+                format!("http://{pub_addr}/api/v1/uds-h1/ping/{i}")
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_h1.status(), StatusCode::OK);
+        let b_h1 = r_h1.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&b_h1).contains("uds-h1"));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn speculative_request_hedging_cuts_tail_latency() {
+    let (slow_addr, _slow_stop) = spawn_h2c_only_mock(|_req| async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(br#"{"node":"slow"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let (fast_addr, _fast_stop) = spawn_h2c_only_mock(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(br#"{"node":"fast"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.hedged_pool]
+        servers = ["http://{slow_addr}", "http://{fast_addr}"]
+        protocol = "h2c"
+        hedge_after_ms = 25
+
+        [[routes]]
+        prefix = "/api/v1/hedged"
+        upstream = "hedged_pool"
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // Send 4 requests so at least one starts on `slow_addr`, triggers hedging at 25ms, and wins via `fast_addr`
+    for _ in 0..4 {
+        let started = std::time::Instant::now();
+        let resp = client
+            .get(format!("http://{pub_addr}/api/v1/hedged").parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"node":"fast"}"#);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "hedged request should never wait 350ms for slow node (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        stats["hedged_requests"].as_u64().unwrap() >= 1,
+        "expected >= 1 hedged request, stats={stats}"
+    );
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn oxidephp_runtime_contract_load_tags_and_deadline() {
+    let seen_deadline = Arc::new(AtomicUsize::new(0));
+    let seen_deadline_clone = Arc::clone(&seen_deadline);
+    let version = Arc::new(AtomicUsize::new(1));
+    let version_clone = Arc::clone(&version);
+
+    let (up_a, _stop_a) = spawn_http_mock(move |req| {
+        let dl = Arc::clone(&seen_deadline_clone);
+        let ver = Arc::clone(&version_clone);
+        async move {
+            if let Some(ms) = req
+                .headers()
+                .get("x-oxide-deadline-ms")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                dl.store(ms, Ordering::SeqCst);
+            }
+            if req.method() == Method::POST && req.uri().path() == "/api/v1/orders/991" {
+                ver.fetch_add(1, Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-oxide-purge-tags", "order:991")
+                    .header(
+                        "x-oxide-load",
+                        "in_flight=15;workers=4;queued=5;mem_mb=210.5",
+                    )
+                    .body(Full::new(Bytes::from_static(br#"{"updated":true}"#)))
+                    .unwrap();
+            }
+            let cur = ver.load(Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header("x-oxide-cache-tags", "order:991,tenant:42")
+                .header("x-oxide-load", "in_flight=2;workers=8;mem_mb=96.0")
+                .body(Full::new(Bytes::from(format!(
+                    r#"{{"order":991,"v":{cur}}}"#
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [server]
+        propagate_deadline = true
+
+        [upstreams.orders]
+        servers = ["http://{up_a}"]
+        overload_in_flight_per_worker = 4.0
+
+        [[routes]]
+        prefix = "/api/v1/orders"
+        upstream = "orders"
+        timeout_ms = 4500
+        [routes.cache]
+        ttl_secs = 300
+        compress = false
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // 1. GET caches response with `X-Oxide-Cache-Tags`, propagates `X-Oxide-Deadline-Ms`
+    //    (stripping spoofed client deadline), and strips internal `X-Oxide-*` response headers.
+    let g1 = client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{pub_addr}/api/v1/orders/991"))
+                .header("x-oxide-deadline-ms", "999999999") // spoof attempt must be stripped!
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g1.status(), StatusCode::OK);
+    assert_eq!(g1.headers().get("x-gateway-cache").unwrap(), "MISS");
+    assert!(g1.headers().get("x-oxide-load").is_none());
+    assert!(g1.headers().get("x-oxide-cache-tags").is_none());
+    assert!(g1.headers().get("x-oxide-purge-tags").is_none());
+    let b1 = g1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b1[..], br#"{"order":991,"v":1}"#);
+
+    let propagated = seen_deadline.load(Ordering::SeqCst);
+    assert!(
+        (1..=4500).contains(&propagated),
+        "expected propagated deadline in 1..=4500ms, got {propagated}"
+    );
+
+    // Confirm warm HIT
+    let g2 = client
+        .get(
+            format!("http://{pub_addr}/api/v1/orders/991")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g2.headers().get("x-gateway-cache").unwrap(), "HIT");
+    let _ = g2.into_body().collect().await.unwrap();
+
+    // 2. POST mutation returns `X-Oxide-Purge-Tags: order:991` AND saturated `X-Oxide-Load`
+    //    (in_flight=15 + queued=5 = 20 / 4 workers = 5.0 >= 4.0 overload threshold!)
+    let p1 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{pub_addr}/api/v1/orders/991"))
+                .body(Full::new(Bytes::from_static(br#"{"qty":2}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::OK);
+    assert!(p1.headers().get("x-oxide-load").is_none());
+    assert!(p1.headers().get("x-oxide-purge-tags").is_none());
+    let _ = p1.into_body().collect().await.unwrap();
+
+    // 3. Immediately after POST, cache tag was evicted AND in-band X-Oxide-Load pushed node
+    //    over overload_in_flight_per_worker (5.0 >= 4.0) -> instant 503 overload shed (<1ms)!
+    let g3 = client
+        .get(
+            format!("http://{pub_addr}/api/v1/orders/991")
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        g3.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected instant overload shed driven by in-band X-Oxide-Load + cache tag eviction"
+    );
+    let _ = g3.into_body().collect().await.unwrap();
+
+    // Verify stats reflect both in-band telemetry and surgical tag purge
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(stats["edge_cache_tag_purges"].as_u64().unwrap() >= 1);
+    assert!(stats["overload_sheds"].as_u64().unwrap() >= 1);
+    let node = &stats["upstreams"]["orders"]["nodes"][0];
+    assert_eq!(node["oxide_active_workers"].as_u64().unwrap(), 4);
+    assert_eq!(node["oxide_in_flight"].as_u64().unwrap(), 20);
+    assert!((node["oxide_peak_memory_mb"].as_f64().unwrap() - 210.5).abs() < 0.2);
+
+    // 4. Verify admin surgical tag purge endpoint `POST /_oxide/cache/purge?tag=tenant:42`
+    let purge_resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://{admin_addr}/_oxide/cache/purge?tag=tenant:42"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(purge_resp.status(), StatusCode::OK);
+    let purge_body = purge_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&purge_body).contains(r#""status":"purged""#));
+
+    let _ = shutdown_tx.send(true);
 }

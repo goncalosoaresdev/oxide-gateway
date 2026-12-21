@@ -4,12 +4,14 @@ ARG DEBIAN_SUITE=bookworm
 ARG CARGO_LTO=fat
 ARG CARGO_CGU=1
 ARG ENABLE_PGO=0
+ARG CARGO_TARGET_FLAGS=""
 
 # Stage 1: Build Oxide Gateway binary with cached dependency layer (+ optional PGO)
 FROM rust:1-${DEBIAN_SUITE} AS builder
 ARG CARGO_LTO
 ARG CARGO_CGU
 ARG ENABLE_PGO
+ARG CARGO_TARGET_FLAGS
 
 WORKDIR /build
 
@@ -18,7 +20,8 @@ COPY Cargo.toml ./
 RUN mkdir -p src \
     && echo 'fn main() {}' > src/main.rs \
     && echo '' > src/lib.rs \
-    && CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
+    && RUSTFLAGS="${CARGO_TARGET_FLAGS}" \
+       CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
        cargo build --release --bin oxide-gateway
 
@@ -30,18 +33,19 @@ RUN touch src/main.rs src/lib.rs \
         rustup component add llvm-tools-preview \
         && LLVM_PROFDATA="$(find "$(rustc --print sysroot)" -name llvm-profdata -type f | head -n 1)" \
         && rm -rf /tmp/pgo-data /tmp/pgo.profdata \
-        && RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
+        && RUSTFLAGS="${CARGO_TARGET_FLAGS} -Cprofile-generate=/tmp/pgo-data" \
            CARGO_PROFILE_RELEASE_LTO=thin \
            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
            cargo build --release --bin oxide-gateway \
         && /build/target/release/oxide-gateway --pgo-train \
         && "${LLVM_PROFDATA}" merge -o /tmp/pgo.profdata /tmp/pgo-data \
-        && RUSTFLAGS="-Cprofile-use=/tmp/pgo.profdata -Cllvm-args=-pgo-warn-missing-function" \
+        && RUSTFLAGS="${CARGO_TARGET_FLAGS} -Cprofile-use=/tmp/pgo.profdata -Cllvm-args=-pgo-warn-missing-function" \
            CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
            CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
            cargo build --release --bin oxide-gateway \
         && rm -rf /tmp/pgo-data /tmp/pgo.profdata; \
     else \
+        RUSTFLAGS="${CARGO_TARGET_FLAGS}" \
         CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
         cargo build --release --bin oxide-gateway; \
@@ -69,8 +73,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /build/target/release/oxide-gateway /usr/local/bin/oxide-gateway
 COPY examples/gateway.toml /etc/oxide-gateway/gateway.toml
 
-ENV MIMALLOC_EAGER_COMMIT=0
-ENV MIMALLOC_PURGE_DELAY=10
+ENV MIMALLOC_EAGER_COMMIT=1
+ENV MIMALLOC_PURGE_DELAY=1000
 ENV OXIDE_GATEWAY_CONFIG=/etc/oxide-gateway/gateway.toml
 ENV OXIDE_LOG_FORMAT=json
 
