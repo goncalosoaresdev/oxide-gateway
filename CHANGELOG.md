@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **OxidePHP Deep Integration**: live `/_oxide/stats` telemetry scraping (`active_workers`, `in_flight`, `peak_php_memory_mb`, `worker_recycles`), worker-saturation-normalized Peak-EWMA load balancing, and proactive `503 Retry-After` overload shedding (`overload_in_flight_per_worker`).
+- **Striped HTTP/2 (`h2c`) Upstreams & Tuned Windows**: multi-socket `h2c_connections` striping with configurable `1 MiB` stream / `4 MiB` connection flow-control windows.
+- **Dynamic Async DNS Discovery**: periodic `dns_refresh_secs` expansion of multi-A-record ECS/Kubernetes service names into individual load-balanced nodes.
+- **Edge Response Cache + Compression**: opt-in per-route GET response caching (`[routes.cache]`) with `Vary` partitioning, `ETag` / `304 Not Modified`, and lazy `zstd` / `gzip` compression.
+- **cgroup v1/v2 CPU Quota Detection**: sizes Tokio worker threads automatically to container vCPUs to prevent Linux CFS throttling.
+
+### Changed
+- **Zero-Allocation Hot Path**: replaced `BoxBody` with concrete `ProxyBody` enum, mutated request/response headers in-place without `HashSet`/`HeaderMap` copies, pre-baked Moka auth cache outcomes into `Arc`, constructed upstream URIs via `Uri::from_parts` with pre-parsed `Authority`, and upgraded the rate limiter to a lock-free atomic GCRA with zero-alloc `&str` lookups.
+
+## [0.0.1] - 2026-12-21
+
+### Added
 - Pure-Rust API Gateway built on Tokio, Hyper 1.5 (HTTP/1.1 & HTTP/2 `h2c`), Moka, and `mimalloc`.
 - Declarative TOML configuration (`gateway.toml`) with `${VAR}` / `${VAR:-default}` environment variable interpolation, startup validation (`--check-config`), and zero-downtime live reload (`SIGHUP` / `POST /_oxide/reload`).
 - Nginx-compatible specificity routing (`exact` > longest segment-aware `prefix`, with optional HTTP method filters and `strip_prefix`).

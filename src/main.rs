@@ -4,6 +4,7 @@ use oxide_gateway::config::GatewayConfig;
 use oxide_gateway::server;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[global_allocator]
@@ -33,7 +34,7 @@ struct Cli {
     #[arg(long, env = "OXIDE_GATEWAY_ADMIN_LISTEN")]
     admin_listen: Option<String>,
 
-    /// Number of Tokio worker threads (defaults to available container CPUs)
+    /// Number of Tokio worker threads (defaults to cgroup v1/v2 container vCPU count)
     #[arg(long, env = "OXIDE_GATEWAY_THREADS")]
     threads: Option<usize>,
 
@@ -44,6 +45,44 @@ struct Cli {
     /// Log format: pretty or json
     #[arg(long, env = "OXIDE_LOG_FORMAT", default_value = "pretty")]
     log_format: String,
+}
+
+/// Detects effective container CPU quota (cgroup v2 `cpu.max` or cgroup v1 `cpu.cfs_quota_us`)
+/// to prevent Tokio thread oversubscription and Linux CFS throttling in ECS / Kubernetes.
+fn detect_container_cpus() -> usize {
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+
+    if let Ok(content) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = content.split_whitespace();
+        if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) {
+            if quota_str != "max" {
+                if let (Ok(quota), Ok(period)) =
+                    (quota_str.parse::<u64>(), period_str.parse::<u64>())
+                {
+                    if quota > 0 && period > 0 {
+                        let cpus = quota.div_ceil(period) as usize;
+                        return cpus.clamp(1, host_cpus);
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Ok(q), Ok(p)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        if let (Ok(quota), Ok(period)) = (q.trim().parse::<i64>(), p.trim().parse::<i64>()) {
+            if quota > 0 && period > 0 {
+                let cpus = ((quota + period - 1) / period) as usize;
+                return cpus.clamp(1, host_cpus);
+            }
+        }
+    }
+
+    host_cpus.max(1)
 }
 
 fn main() -> Result<()> {
@@ -69,12 +108,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder.thread_name("oxide-gw").enable_all();
-    if let Some(threads) = cli.threads {
-        rt_builder.worker_threads(threads.max(1));
-    }
-    let rt = rt_builder.build()?;
+    let container_cpus = detect_container_cpus();
+    let worker_threads = cli.threads.unwrap_or(container_cpus).max(1);
+    info!(
+        container_cpus,
+        worker_threads, "Configured cgroup-aware Tokio worker topology"
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .thread_name("oxide-gw")
+        .enable_all()
+        .build()?;
 
     rt.block_on(server::serve(cfg, Some(cli.config)))
 }

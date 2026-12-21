@@ -1,10 +1,10 @@
+use crate::body::ProxyBody;
 use crate::config::{JwtAuthConfig, JwtMode};
 use crate::upstream::HyperClient;
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::BodyExt;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -104,11 +104,7 @@ impl JwksCache {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&self.url)
-            .body(
-                Empty::<Bytes>::new()
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
+            .body(ProxyBody::empty())
             .map_err(|e| JwtError::JwksUnavailable(format!("Invalid JWKS URI: {e}")))?;
 
         let resp = tokio::time::timeout(Duration::from_secs(3), self.client.request(req))

@@ -19,11 +19,12 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
   - **Tier 3 — Upstream Subrequest Fallback**: Transparently falls back to `/api/internal/verify` on cache misses, honoring `Cache-Control: max-age` / `no-store`.
 - **Automatic Anti-Spoofing & Optional HMAC Context Signing** — Automatically strips untrusted client-supplied headers (`X-Gateway-Secret`, `X-User-Id`, `X-Permissions`, `X-Features`, etc.) before injecting verified auth headers, with optional HMAC-SHA256 signed context headers (`X-Gateway-Signature` + `X-Gateway-Timestamp`).
 - **Native OxidePHP Integration**
-  - **HTTP/2 Cleartext (`h2c`) Upstream Multiplexing** — Multiplexes concurrent requests over persistent TCP connections with HPACK header compression directly to OxidePHP's Hyper HTTP/2 server.
-  - **Drain-Aware Active Health Checks** — Detects OxidePHP's `503 {"status":"draining"}` response on `SIGTERM` and immediately ejects draining tasks from rotation.
-  - **Peak-EWMA + Least-In-Flight Load Balancing & Circuit Breaker** — Routes to the fastest, least-loaded healthy replica with automatic idempotent failover.
-- **Zero-Copy Streaming Reverse Proxy** — Streams request uploads (with streaming `max_body_bytes` enforcement -> `413`) and SSE / `BinaryFileResponse` / `StreamedResponse` downloads in constant O(1) memory.
-- **Per-Tenant / Per-User Token-Bucket Rate Limiting** — Bounded in-memory rate limiting keyed by client IP or any verified header (e.g., `header:X-Tenant-Id`).
+  - **Striped HTTP/2 (`h2c`) Upstream Multiplexing** — Stripes concurrent requests across multiple persistent HTTP/2 sockets (`h2c_connections`) with tuned `1 MiB` / `4 MiB` flow-control windows and HPACK header compression directly to OxidePHP's Hyper HTTP/2 server.
+  - **Live OxidePHP Worker-Saturation Load Balancing & Overload Shedding** — Actively probes `/healthz` (ejecting `503 {"status":"draining"}` on `SIGTERM`) and optionally scrapes OxidePHP's `/_oxide/stats` (`active_workers`, `in_flight`, `peak_php_memory_mb`) to steer traffic away from saturated PHP worker pools and shed overload cleanly with `503 Retry-After`.
+  - **Dynamic Async DNS Discovery** — Periodically resolves multi-A-record ECS/Kubernetes service names into individual load-balanced nodes while preserving EWMA & OxidePHP telemetry.
+- **Zero-Allocation Hot Path & Edge Offloading**
+  - Concrete zero-boxing `ProxyBody`, in-place header sanitization, pre-baked Moka auth outcomes, lock-free atomic GCRA rate limiting, and cgroup v1/v2 CPU-quota-aware Tokio thread sizing.
+  - Opt-in per-route **Edge Response Cache** (`moka` + `ETag`/`304 Not Modified` + lazy `zstd`/`gzip` compression + `Vary` tenant partitioning).
 - **Zero-Downtime Operations** — Graceful `SIGTERM`/`SIGINT` draining, live config reload via `SIGHUP` or `POST /_oxide/reload`, on-demand auth cache purge (`POST /_oxide/cache/purge`), JSON stats (`/_oxide/stats`), and Prometheus `/metrics` on an isolated admin port.
 
 ---

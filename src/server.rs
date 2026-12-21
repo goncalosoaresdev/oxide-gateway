@@ -1,9 +1,10 @@
 use crate::auth::AuthPolicyStats;
+use crate::body::ProxyBody;
 use crate::config::GatewayConfig;
 use crate::proxy::{
     full_body, proxy_request, resolve_request_id, GatewayCounters, RuntimeSnapshot,
 };
-use crate::upstream::{ProxyBody, UpstreamStats};
+use crate::upstream::UpstreamStats;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -96,6 +97,9 @@ struct GatewayStatsResponse {
     healthz_hits: u64,
     route_not_found: u64,
     rate_limited: u64,
+    overload_sheds: u64,
+    edge_cache_hits: u64,
+    edge_cache_misses: u64,
     body_too_large: u64,
     upstream_errors: u64,
     upstream_timeouts: u64,
@@ -418,6 +422,7 @@ fn handle_admin_request(state: &GatewayState, req: Request<Incoming>) -> Respons
 
     if method == Method::POST && path == "/_oxide/cache/purge" {
         snap.auth.purge_all();
+        snap.edge_caches.purge_all();
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
@@ -491,6 +496,7 @@ fn build_stats_response(state: &GatewayState, snap: &RuntimeSnapshot) -> Respons
     } else {
         "ok"
     };
+    let (edge_cache_hits, edge_cache_misses) = snap.edge_caches.totals();
     let payload = GatewayStatsResponse {
         service: snap.config.server.service_name.clone(),
         status,
@@ -500,6 +506,9 @@ fn build_stats_response(state: &GatewayState, snap: &RuntimeSnapshot) -> Respons
         healthz_hits: state.counters.healthz_hits.load(Ordering::Relaxed),
         route_not_found: state.counters.route_not_found.load(Ordering::Relaxed),
         rate_limited: state.counters.rate_limited.load(Ordering::Relaxed),
+        overload_sheds: state.counters.overload_sheds.load(Ordering::Relaxed),
+        edge_cache_hits,
+        edge_cache_misses,
         body_too_large: state.counters.body_too_large.load(Ordering::Relaxed),
         upstream_errors: state.counters.upstream_errors.load(Ordering::Relaxed),
         upstream_timeouts: state.counters.upstream_timeouts.load(Ordering::Relaxed),
@@ -533,6 +542,20 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
         out,
         "# TYPE oxide_gateway_rate_limited_total counter\noxide_gateway_rate_limited_total {}",
         state.counters.rate_limited.load(Ordering::Relaxed)
+    );
+    let (edge_cache_hits, edge_cache_misses) = snap.edge_caches.totals();
+    let _ = writeln!(
+        out,
+        "# TYPE oxide_gateway_overload_sheds_total counter\noxide_gateway_overload_sheds_total {}",
+        state.counters.overload_sheds.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE oxide_gateway_edge_cache_hits_total counter\noxide_gateway_edge_cache_hits_total {edge_cache_hits}"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE oxide_gateway_edge_cache_misses_total counter\noxide_gateway_edge_cache_misses_total {edge_cache_misses}"
     );
     let _ = writeln!(
         out,
@@ -621,6 +644,24 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
                 "oxide_gateway_upstream_node_ewma_latency_ms{{upstream=\"{cluster}\",node=\"{url}\"}} {:.3}",
                 node.ewma_latency_ms
             );
+            if let Some(workers) = node.oxide_active_workers {
+                let _ = writeln!(
+                    out,
+                    "oxide_gateway_upstream_oxide_active_workers{{upstream=\"{cluster}\",node=\"{url}\"}} {workers}"
+                );
+            }
+            if let Some(ox_in_flight) = node.oxide_in_flight {
+                let _ = writeln!(
+                    out,
+                    "oxide_gateway_upstream_oxide_in_flight{{upstream=\"{cluster}\",node=\"{url}\"}} {ox_in_flight}"
+                );
+            }
+            if let Some(mem_mb) = node.oxide_peak_memory_mb {
+                let _ = writeln!(
+                    out,
+                    "oxide_gateway_upstream_oxide_peak_memory_mb{{upstream=\"{cluster}\",node=\"{url}\"}} {mem_mb:.1}"
+                );
+            }
         }
     }
 

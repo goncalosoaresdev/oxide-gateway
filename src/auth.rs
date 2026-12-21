@@ -1,3 +1,4 @@
+use crate::body::ProxyBody;
 use crate::config::{AuthPolicyConfig, HmacSignatureConfig, JwtMode};
 use crate::jwt::{CompiledJwtVerifier, JwtError, JwtVerified};
 use crate::redis_cache::{CompiledRedisAuth, RedisLookupResult};
@@ -7,7 +8,7 @@ use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::BodyExt;
 use moka::future::Cache;
 use moka::Expiry;
 use serde::Serialize;
@@ -27,6 +28,8 @@ pub struct VerifiedAuthContext {
     pub inject_headers: Vec<(HeaderName, HeaderValue)>,
     pub expose_headers: Vec<(HeaderName, HeaderValue)>,
     pub ttl: Duration,
+    /// Pre-baked outcome for Tier 1 Moka RAM hits (zero `Vec` allocations when HMAC is off)
+    pub prebaked_cached: Option<Arc<AuthOutcome>>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +48,7 @@ pub struct AuthDenied {
 
 #[derive(Debug)]
 pub enum AuthDecision {
-    Allow(AuthOutcome),
+    Allow(Arc<AuthOutcome>),
     Deny(AuthDenied),
     UpstreamError(String),
 }
@@ -365,8 +368,11 @@ impl CompiledAuthPolicy {
                         )
                         .await
                     {
-                        Ok((ctx, cacheable)) => {
+                        Ok((mut ctx, cacheable)) => {
                             if cacheable && !ctx.ttl.is_zero() {
+                                if self.hmac.is_none() {
+                                    ctx.prebaked_cached = Some(self.build_cached_outcome(&ctx));
+                                }
                                 Ok(Arc::new(ctx))
                             } else {
                                 Err(AuthFetchError::Uncacheable(ctx))
@@ -456,6 +462,7 @@ impl CompiledAuthPolicy {
                                 inject_headers: v.headers,
                                 expose_headers,
                                 ttl,
+                                prebaked_cached: None,
                             },
                             !ttl.is_zero(),
                         ));
@@ -511,6 +518,7 @@ impl CompiledAuthPolicy {
                             inject_headers: inject,
                             expose_headers,
                             ttl,
+                            prebaked_cached: None,
                         },
                         !ttl.is_zero(),
                     ));
@@ -595,17 +603,20 @@ impl CompiledAuthPolicy {
         Ok((ctx, cacheable))
     }
 
-    fn build_fresh_outcome(&self, ctx: &VerifiedAuthContext) -> AuthOutcome {
+    fn build_fresh_outcome(&self, ctx: &VerifiedAuthContext) -> Arc<AuthOutcome> {
         let mut inject = ctx.inject_headers.clone();
         self.append_static_and_hmac(&mut inject);
-        AuthOutcome {
+        Arc::new(AuthOutcome {
             inject_headers: inject,
             expose_headers: ctx.expose_headers.clone(),
             from_gateway_cache: false,
-        }
+        })
     }
 
-    fn build_cached_outcome(&self, ctx: &VerifiedAuthContext) -> AuthOutcome {
+    fn build_cached_outcome(&self, ctx: &VerifiedAuthContext) -> Arc<AuthOutcome> {
+        if let Some(prebaked) = &ctx.prebaked_cached {
+            return Arc::clone(prebaked);
+        }
         let mut inject = ctx.inject_headers.clone();
         self.append_static_and_hmac(&mut inject);
         let expose = ctx
@@ -619,11 +630,11 @@ impl CompiledAuthPolicy {
                 }
             })
             .collect();
-        AuthOutcome {
+        Arc::new(AuthOutcome {
             inject_headers: inject,
             expose_headers: expose,
             from_gateway_cache: true,
-        }
+        })
     }
 
     fn append_static_and_hmac(&self, inject: &mut Vec<(HeaderName, HeaderValue)>) {
@@ -672,7 +683,7 @@ impl CompiledAuthPolicy {
         self.upstream_calls.fetch_add(1, Ordering::Relaxed);
 
         let mut excluded: Option<usize> = None;
-        let max_attempts = (cluster.retries + 1).min(cluster.nodes.len().max(1));
+        let max_attempts = (cluster.retries + 1).min(cluster.node_count().max(1));
 
         for attempt in 0..max_attempts {
             let Some((node_idx, node)) = cluster.pick_node(excluded) else {
@@ -702,17 +713,13 @@ impl CompiledAuthPolicy {
                 }
             }
 
-            let req = builder
-                .body(
-                    Empty::<Bytes>::new()
-                        .map_err(|never| match never {})
-                        .boxed(),
-                )
-                .map_err(|e| {
-                    AuthFetchError::Upstream(format!("Failed to build auth request: {e}"))
-                })?;
+            let req = builder.body(ProxyBody::empty()).map_err(|e| {
+                AuthFetchError::Upstream(format!("Failed to build auth request: {e}"))
+            })?;
 
-            let resp = match tokio::time::timeout(self.timeout, cluster.client.request(req)).await {
+            let resp = match tokio::time::timeout(self.timeout, cluster.pick_client().request(req))
+                .await
+            {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
                     node.record_error(&cluster.circuit_breaker);
@@ -785,6 +792,7 @@ impl CompiledAuthPolicy {
                         inject_headers,
                         expose_headers,
                         ttl,
+                        prebaked_cached: None,
                     },
                     cacheable,
                 ));
