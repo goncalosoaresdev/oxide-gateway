@@ -131,8 +131,10 @@ impl Default for CircuitBreakerConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthPolicyConfig {
-    pub upstream: String,
-    pub path: String,
+    #[serde(default)]
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default = "default_auth_method")]
     pub method: String,
     #[serde(default = "default_auth_timeout_ms")]
@@ -163,6 +165,86 @@ pub struct AuthPolicyConfig {
     pub hmac_signature: Option<HmacSignatureConfig>,
     #[serde(default = "default_true")]
     pub passthrough_error_body: bool,
+    /// Optional Tier-2a local JWT/JWKS verifier in Rust (standalone or prefilter mode)
+    #[serde(default)]
+    pub jwt: Option<JwtAuthConfig>,
+    /// Optional Tier-2b direct Redis auth-cache reader (+ optional write-through & Pub/Sub invalidation)
+    #[serde(default)]
+    pub redis: Option<RedisAuthConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum JwtMode {
+    /// Validate JWT locally and allow immediately without hitting Redis or auth-service
+    #[default]
+    Standalone,
+    /// Validate JWT signature/exp at the edge (fail-fast 401), then enrich from Redis / auth-service
+    Prefilter,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JwtAuthConfig {
+    #[serde(default)]
+    pub mode: JwtMode,
+    #[serde(default = "default_jwt_algorithm")]
+    pub algorithm: String,
+    /// Shared HMAC secret (for HS256 / HS384 / HS512)
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// PEM-encoded public key (for RS256/384/512, ES256/384, EdDSA)
+    #[serde(default)]
+    pub public_key_pem: Option<String>,
+    /// Path to PEM public key file on disk
+    #[serde(default)]
+    pub public_key_file: Option<String>,
+    /// HTTP JWKS endpoint URL (e.g., http://auth-service:8000/.well-known/jwks.json)
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    #[serde(default = "default_jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    #[serde(default = "default_jwt_header")]
+    pub header: String,
+    #[serde(default = "default_jwt_scheme")]
+    pub scheme: String,
+    #[serde(default)]
+    pub issuers: Vec<String>,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default = "default_jwt_leeway_secs")]
+    pub leeway_secs: u64,
+    #[serde(default = "default_jwt_cache_value")]
+    pub cache_header_value: String,
+    /// Map of JWT claim name (supports dot-paths like `user.id`) -> forwarded HTTP header name
+    #[serde(default)]
+    pub claim_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedisAuthConfig {
+    /// Redis connection URL (e.g., redis://redis:6379/0)
+    pub url: String,
+    /// Key template supporting `{token_sha256}`, `{token_blake3}`, `{header:<name>}`, `{jwt:<claim>}`
+    pub key_template: String,
+    #[serde(default = "default_redis_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Map of JSON field in Redis payload -> forwarded HTTP header name
+    #[serde(default)]
+    pub json_headers: BTreeMap<String, String>,
+    /// Optional header name carrying cache source (defaults to `X-Auth-Cache`)
+    #[serde(default = "default_redis_cache_value")]
+    pub cache_header_value: String,
+    /// When true, auth-service fallback hits are written back to Redis so all gateway replicas share them
+    #[serde(default)]
+    pub write_through: bool,
+    #[serde(default = "default_redis_write_ttl_secs")]
+    pub write_ttl_secs: u64,
+    /// Optional Redis Pub/Sub channel for real-time local Moka cache invalidation across replicas
+    #[serde(default)]
+    pub invalidation_channel: Option<String>,
+    /// Header containing the bearer token used for `{token_sha256}` / `{token_blake3}`
+    #[serde(default = "default_jwt_header")]
+    pub token_header: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -301,6 +383,33 @@ fn default_rate_limit_key() -> String {
 fn default_rate_limit_max_keys() -> u64 {
     100_000
 }
+fn default_jwt_algorithm() -> String {
+    "HS256".to_string()
+}
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+fn default_jwt_header() -> String {
+    "authorization".to_string()
+}
+fn default_jwt_scheme() -> String {
+    "Bearer".to_string()
+}
+fn default_jwt_leeway_secs() -> u64 {
+    30
+}
+fn default_jwt_cache_value() -> String {
+    "JWT-LOCAL".to_string()
+}
+fn default_redis_timeout_ms() -> u64 {
+    150
+}
+fn default_redis_cache_value() -> String {
+    "REDIS-HIT".to_string()
+}
+fn default_redis_write_ttl_secs() -> u64 {
+    60
+}
 
 impl GatewayConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -380,24 +489,102 @@ impl GatewayConfig {
         }
 
         for (name, policy) in &self.auth {
-            if !self.upstreams.contains_key(&policy.upstream) {
+            let has_upstream = match (&policy.upstream, &policy.path) {
+                (Some(upstream), Some(path)) => {
+                    if !self.upstreams.contains_key(upstream) {
+                        bail!("Auth policy '{name}' references unknown upstream '{upstream}'");
+                    }
+                    if !path.starts_with('/') {
+                        bail!("Auth policy '{name}' path '{path}' must start with '/'");
+                    }
+                    true
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    bail!("Auth policy '{name}' must specify both 'upstream' and 'path' (or neither when using standalone JWT)");
+                }
+                (None, None) => false,
+            };
+
+            let has_standalone_jwt = policy
+                .jwt
+                .as_ref()
+                .is_some_and(|j| j.mode == JwtMode::Standalone);
+            let has_redis = policy.redis.is_some();
+
+            if !has_upstream && !has_standalone_jwt && !has_redis {
                 bail!(
-                    "Auth policy '{name}' references unknown upstream '{}'",
-                    policy.upstream
+                    "Auth policy '{name}' must configure an upstream+path, standalone JWT, or Redis auth source"
                 );
             }
-            if !policy.path.starts_with('/') {
-                bail!(
-                    "Auth policy '{name}' path '{}' must start with '/'",
-                    policy.path
-                );
-            }
+
             Method::from_str(&policy.method).with_context(|| {
                 format!(
                     "Auth policy '{name}' has invalid method '{}'",
                     policy.method
                 )
             })?;
+
+            if let Some(jwt) = &policy.jwt {
+                let key_sources = usize::from(jwt.secret.is_some())
+                    + usize::from(jwt.public_key_pem.is_some())
+                    + usize::from(jwt.public_key_file.is_some())
+                    + usize::from(jwt.jwks_url.is_some());
+                if key_sources != 1 {
+                    bail!(
+                        "Auth policy '{name}' jwt config must specify exactly one of: secret, public_key_pem, public_key_file, or jwks_url"
+                    );
+                }
+                if let Some(jwks) = &jwt.jwks_url {
+                    let uri: http::Uri = jwks.parse().with_context(|| {
+                        format!("Auth policy '{name}' invalid jwks_url '{jwks}'")
+                    })?;
+                    if uri.scheme_str() != Some("http") || uri.authority().is_none() {
+                        bail!(
+                            "Auth policy '{name}' jwks_url '{jwks}' must be a valid http://host[:port]/path URL"
+                        );
+                    }
+                }
+                HeaderName::from_str(&jwt.header).with_context(|| {
+                    format!("Auth policy '{name}' invalid jwt.header '{}'", jwt.header)
+                })?;
+                HeaderValue::from_str(&jwt.cache_header_value).with_context(|| {
+                    format!("Auth policy '{name}' invalid jwt.cache_header_value")
+                })?;
+                for (claim, dst) in &jwt.claim_headers {
+                    if claim.trim().is_empty() {
+                        bail!("Auth policy '{name}' jwt.claim_headers cannot have an empty claim name");
+                    }
+                    HeaderName::from_str(dst).with_context(|| {
+                        format!("Auth policy '{name}' invalid jwt.claim_headers target '{dst}'")
+                    })?;
+                }
+            }
+
+            if let Some(rc) = &policy.redis {
+                if rc.url.trim().is_empty() {
+                    bail!("Auth policy '{name}' redis.url cannot be empty");
+                }
+                if rc.key_template.trim().is_empty() {
+                    bail!("Auth policy '{name}' redis.key_template cannot be empty");
+                }
+                HeaderName::from_str(&rc.token_header).with_context(|| {
+                    format!(
+                        "Auth policy '{name}' invalid redis.token_header '{}'",
+                        rc.token_header
+                    )
+                })?;
+                HeaderValue::from_str(&rc.cache_header_value).with_context(|| {
+                    format!("Auth policy '{name}' invalid redis.cache_header_value")
+                })?;
+                for (field, dst) in &rc.json_headers {
+                    if field.trim().is_empty() {
+                        bail!("Auth policy '{name}' redis.json_headers cannot have an empty field name");
+                    }
+                    HeaderName::from_str(dst).with_context(|| {
+                        format!("Auth policy '{name}' invalid redis.json_headers target '{dst}'")
+                    })?;
+                }
+            }
 
             for h in &policy.forward_headers {
                 HeaderName::from_str(h).with_context(|| {

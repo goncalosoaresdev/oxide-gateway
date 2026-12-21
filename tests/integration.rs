@@ -548,3 +548,498 @@ async fn h2c_upstream_multiplexing_and_oxidephp_drain_failover() {
 
     let _ = shutdown_tx.send(true);
 }
+
+/// Minimal in-process RESP2 Redis mock server supporting PING, HELLO, CLIENT, GET, SET/SETEX,
+/// and SUBSCRIBE (for real TCP testing of `redis::aio::ConnectionManager` & Pub/Sub).
+async fn spawn_mock_redis(
+    initial_data: Vec<(String, String)>,
+) -> (
+    SocketAddr,
+    Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>,
+    tokio::sync::broadcast::Sender<(String, String)>,
+    watch::Sender<bool>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Arc::new(parking_lot::Mutex::new(
+        initial_data
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+    ));
+    let (pubsub_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(32);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let store_bg = Arc::clone(&store);
+    let pubsub_bg = pubsub_tx.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let store_c = Arc::clone(&store_bg);
+                    let pubsub_c = pubsub_bg.clone();
+                    tokio::spawn(async move {
+                        let (rd, mut wr) = stream.into_split();
+                        let mut reader = BufReader::new(rd);
+
+                        async fn read_resp_array<R: tokio::io::AsyncBufRead + Unpin>(
+                            r: &mut R,
+                        ) -> Option<Vec<String>> {
+                            let mut line = String::new();
+                            if r.read_line(&mut line).await.ok()? == 0 {
+                                return None;
+                            }
+                            let trimmed = line.trim();
+                            let count: usize = trimmed.strip_prefix('*')?.parse().ok()?;
+                            let mut args = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                line.clear();
+                                r.read_line(&mut line).await.ok()?;
+                                let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+                                let mut buf = vec![0u8; len + 2];
+                                r.read_exact(&mut buf).await.ok()?;
+                                args.push(String::from_utf8_lossy(&buf[..len]).to_string());
+                            }
+                            Some(args)
+                        }
+
+                        while let Some(args) = read_resp_array(&mut reader).await {
+                            if args.is_empty() {
+                                continue;
+                            }
+                            let cmd = args[0].to_ascii_uppercase();
+                            match cmd.as_str() {
+                                "PING" => {
+                                    let _ = wr.write_all(b"+PONG\r\n").await;
+                                }
+                                "CLIENT" => {
+                                    let _ = wr.write_all(b"+OK\r\n").await;
+                                }
+                                "HELLO" => {
+                                    let _ = wr
+                                        .write_all(b"-ERR unknown command 'HELLO'\r\n")
+                                        .await;
+                                }
+                                "GET" if args.len() >= 2 => {
+                                    let val = store_c.lock().get(&args[1]).cloned();
+                                    match val {
+                                        Some(v) => {
+                                            let resp = format!("${}\r\n{}\r\n", v.len(), v);
+                                            let _ = wr.write_all(resp.as_bytes()).await;
+                                        }
+                                        None => {
+                                            let _ = wr.write_all(b"$-1\r\n").await;
+                                        }
+                                    }
+                                }
+                                "SET" if args.len() >= 3 => {
+                                    store_c.lock().insert(args[1].clone(), args[2].clone());
+                                    let _ = wr.write_all(b"+OK\r\n").await;
+                                }
+                                "SETEX" if args.len() >= 4 => {
+                                    store_c.lock().insert(args[1].clone(), args[3].clone());
+                                    let _ = wr.write_all(b"+OK\r\n").await;
+                                }
+                                "SUBSCRIBE" if args.len() >= 2 => {
+                                    let ch = args[1].clone();
+                                    let ack = format!(
+                                        "*3\r\n$9\r\nsubscribe\r\n${}\r\n{}\r\n:1\r\n",
+                                        ch.len(),
+                                        ch
+                                    );
+                                    if wr.write_all(ack.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let mut sub_rx = pubsub_c.subscribe();
+                                    while let Ok((msg_ch, payload)) = sub_rx.recv().await {
+                                        if msg_ch == ch {
+                                            let frame = format!(
+                                                "*3\r\n$7\r\nmessage\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                                                msg_ch.len(),
+                                                msg_ch,
+                                                payload.len(),
+                                                payload
+                                            );
+                                            if wr.write_all(frame.as_bytes()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    let _ = wr.write_all(b"+OK\r\n").await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    (addr, store, pubsub_tx, stop_tx)
+}
+
+#[tokio::test]
+async fn phase2_standalone_jwt_auth_and_anti_spoofing() {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (svc_addr, _stop) = spawn_http_mock(|req| async move {
+        let payload = serde_json::json!({
+            "user_id": req.headers().get("x-user-id").and_then(|v| v.to_str().ok()),
+            "partner_id": req.headers().get("x-partner-id").and_then(|v| v.to_str().ok()),
+            "permissions": req.headers().get("x-permissions").and_then(|v| v.to_str().ok()),
+            "secret": req.headers().get("x-gateway-secret").and_then(|v| v.to_str().ok()),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.vehicle_service]
+        servers = ["http://{svc_addr}"]
+
+        [auth.jwt_local]
+        cache_ttl_secs = 30
+        [auth.jwt_local.static_inject_headers]
+        X-Gateway-Secret = "gw-secret-jwt"
+        [auth.jwt_local.jwt]
+        mode = "standalone"
+        algorithm = "HS256"
+        secret = "my-jwt-signing-secret"
+        issuers = ["fcm-auth"]
+        [auth.jwt_local.jwt.claim_headers]
+        sub = "X-User-Id"
+        partner_id = "X-Partner-Id"
+        permissions = "X-Permissions"
+
+        [[routes]]
+        prefix = "/api/v1/vehicles"
+        upstream = "vehicle_service"
+        auth = "jwt_local"
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let valid_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({
+            "sub": "101",
+            "iss": "fcm-auth",
+            "exp": exp,
+            "partner_id": "p-55",
+            "permissions": ["vehicles.read", "vehicles.export"],
+        }),
+        &EncodingKey::from_secret(b"my-jwt-signing-secret"),
+    )
+    .unwrap();
+
+    // 1. Valid JWT succeeds with zero auth-service upstream + strips spoofed headers
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/vehicles/1"))
+        .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
+        .header("x-user-id", "SPOOFED")
+        .header("x-gateway-secret", "SPOOFED")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-auth-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("JWT-LOCAL")
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json["user_id"], "101");
+    assert_eq!(json["partner_id"], "p-55");
+    assert_eq!(json["permissions"], "vehicles.read,vehicles.export");
+    assert_eq!(json["secret"], "gw-secret-jwt");
+
+    // 2. Second request hits Moka RAM cache (`GATEWAY-HIT`)
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/vehicles/2"))
+        .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-auth-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("GATEWAY-HIT")
+    );
+
+    // 3. Invalid signature rejected locally with 401
+    let bad_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "101", "iss": "fcm-auth", "exp": exp }),
+        &EncodingKey::from_secret(b"wrong-secret"),
+    )
+    .unwrap();
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/vehicles/3"))
+        .header(header::AUTHORIZATION, format!("Bearer {bad_jwt}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Stats report `jwt_local_hits == 1` and `jwt_rejected == 1`
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(stats["auth"]["jwt_local"]["jwt_local_hits"], 1);
+    assert_eq!(stats["auth"]["jwt_local"]["jwt_rejected"], 1);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn phase2_jwt_prefilter_redis_direct_hit_write_through_and_pubsub_invalidation() {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let warm_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "77", "exp": exp }),
+        &EncodingKey::from_secret(b"shared-jwt-secret"),
+    )
+    .unwrap();
+    let cold_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "88", "exp": exp }),
+        &EncodingKey::from_secret(b"shared-jwt-secret"),
+    )
+    .unwrap();
+
+    let warm_sha = {
+        let d = Sha256::digest(warm_jwt.as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let warm_redis_key = format!("fcm:auth:{warm_sha}:partner-9");
+    let warm_redis_json = serde_json::json!({
+        "user_id": "77",
+        "partner_id": "partner-9",
+        "permissions": ["invoices.read", "invoices.create"],
+        "features": ["billing_v2"]
+    })
+    .to_string();
+
+    let (redis_addr, redis_store, pubsub_tx, _redis_stop) =
+        spawn_mock_redis(vec![(warm_redis_key, warm_redis_json)]).await;
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let auth_calls_c = Arc::clone(&auth_calls);
+    let (auth_addr, _auth_stop) = spawn_http_mock(move |_req| {
+        let calls = Arc::clone(&auth_calls_c);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("x-user-id", "88")
+                .header("x-partner-id", "partner-9")
+                .header("x-permissions", "invoices.admin")
+                .header("x-features", "billing_v2")
+                .header("x-auth-cache", "AUTH-MISS")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (inv_addr, _inv_stop) = spawn_http_mock(|req| async move {
+        let payload = serde_json::json!({
+            "user_id": req.headers().get("x-user-id").and_then(|v| v.to_str().ok()),
+            "permissions": req.headers().get("x-permissions").and_then(|v| v.to_str().ok()),
+            "features": req.headers().get("x-features").and_then(|v| v.to_str().ok()),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = format!(
+        r#"
+        [upstreams.auth_service]
+        servers = ["http://{auth_addr}"]
+
+        [upstreams.invoice_service]
+        servers = ["http://{inv_addr}"]
+
+        [auth.fcm_tiered]
+        upstream = "auth_service"
+        path = "/api/internal/verify"
+        forward_headers = ["Authorization", "X-Partner-Id"]
+        cache_key_headers = ["Authorization", "X-Partner-Id"]
+        cache_ttl_secs = 60
+        [auth.fcm_tiered.copy_response_headers]
+        x-user-id = "X-User-Id"
+        x-partner-id = "X-Partner-Id"
+        x-permissions = "X-Permissions"
+        x-features = "X-Features"
+        [auth.fcm_tiered.expose_response_headers]
+        x-auth-cache = "X-Auth-Cache"
+        [auth.fcm_tiered.jwt]
+        mode = "prefilter"
+        algorithm = "HS256"
+        secret = "shared-jwt-secret"
+        [auth.fcm_tiered.jwt.claim_headers]
+        sub = "X-User-Id"
+        [auth.fcm_tiered.redis]
+        url = "redis://{redis_addr}/0"
+        key_template = "fcm:auth:{{token_sha256}}:{{header:x-partner-id}}"
+        timeout_ms = 500
+        write_through = true
+        write_ttl_secs = 60
+        invalidation_channel = "oxide:auth:invalidate"
+        [auth.fcm_tiered.redis.json_headers]
+        user_id = "X-User-Id"
+        partner_id = "X-Partner-Id"
+        permissions = "X-Permissions"
+        features = "X-Features"
+
+        [[routes]]
+        prefix = "/api/v1/invoices"
+        upstream = "invoice_service"
+        auth = "fcm_tiered"
+        "#
+    );
+
+    let (pub_addr, admin_addr, shutdown_tx, _state) = start_gateway(&cfg).await;
+    let client = test_client();
+
+    // Wait briefly for Redis Pub/Sub subscriber to connect & SUBSCRIBE
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. Invalid JWT fails fast at Tier 2a (0 Redis lookups, 0 auth-service calls)
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/invoices/1"))
+        .header(header::AUTHORIZATION, "Bearer not-a-real-jwt")
+        .header("x-partner-id", "partner-9")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Warm token hits Redis directly (Tier 2b) -> ZERO auth-service calls!
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/invoices/2"))
+        .header(header::AUTHORIZATION, format!("Bearer {warm_jwt}"))
+        .header("x-partner-id", "partner-9")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-auth-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("REDIS-HIT")
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json["user_id"], "77");
+    assert_eq!(json["permissions"], "invoices.read,invoices.create");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Cold token misses Redis -> falls back to auth-service -> writes through to Redis!
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/invoices/3"))
+        .header(header::AUTHORIZATION, format!("Bearer {cold_jwt}"))
+        .header("x-partner-id", "partner-9")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+
+    // Give fire-and-forget write-through task a moment to complete SETEX
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cold_sha = {
+        let d = Sha256::digest(cold_jwt.as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let cold_key = format!("fcm:auth:{cold_sha}:partner-9");
+    assert!(
+        redis_store.lock().contains_key(&cold_key),
+        "Write-through must populate Redis key for other gateway replicas"
+    );
+
+    // 4. Broadcast invalidation over Redis Pub/Sub -> evicts local Moka RAM cache!
+    let _ = pubsub_tx.send(("oxide:auth:invalidate".to_string(), "*".to_string()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 5. Next request for `cold_jwt` now gets `REDIS-HIT` directly without hitting auth-service!
+    let req = Request::builder()
+        .uri(format!("http://{pub_addr}/api/v1/invoices/4"))
+        .header(header::AUTHORIZATION, format!("Bearer {cold_jwt}"))
+        .header("x-partner-id", "partner-9")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-auth-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("REDIS-HIT")
+    );
+    assert_eq!(
+        auth_calls.load(Ordering::SeqCst),
+        1,
+        "After Pub/Sub invalidation, cold token must be served from Redis write-through with 0 new auth-service calls"
+    );
+
+    // Verify stats expose Redis + Pub/Sub telemetry
+    let stats_resp = client
+        .get(format!("http://{admin_addr}/_oxide/stats").parse().unwrap())
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(stats["auth"]["fcm_tiered"]["redis_hits"], 2);
+    assert_eq!(stats["auth"]["fcm_tiered"]["redis_misses"], 1);
+    assert_eq!(stats["auth"]["fcm_tiered"]["pubsub_invalidations"], 1);
+
+    let _ = shutdown_tx.send(true);
+}

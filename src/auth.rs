@@ -1,4 +1,6 @@
-use crate::config::{AuthPolicyConfig, HmacSignatureConfig};
+use crate::config::{AuthPolicyConfig, HmacSignatureConfig, JwtMode};
+use crate::jwt::{CompiledJwtVerifier, JwtError, JwtVerified};
+use crate::redis_cache::{CompiledRedisAuth, RedisLookupResult};
 use crate::upstream::{UpstreamCluster, UpstreamRegistry};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -15,6 +17,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -52,6 +55,12 @@ pub struct AuthPolicyStats {
     pub total_checks: u64,
     pub cache_hits: u64,
     pub coalesced_hits: u64,
+    pub jwt_local_hits: u64,
+    pub jwt_rejected: u64,
+    pub redis_hits: u64,
+    pub redis_misses: u64,
+    pub redis_errors: u64,
+    pub pubsub_invalidations: u64,
     pub upstream_calls: u64,
     pub denied: u64,
     pub errors: u64,
@@ -86,8 +95,8 @@ struct CompiledHmac {
 
 pub struct CompiledAuthPolicy {
     pub name: String,
-    pub upstream_name: String,
-    pub path: String,
+    pub upstream_name: Option<String>,
+    pub path: Option<String>,
     pub method: Method,
     pub timeout: Duration,
     pub forward_headers: Vec<HeaderName>,
@@ -101,11 +110,15 @@ pub struct CompiledAuthPolicy {
     pub static_inject_headers: Vec<(HeaderName, HeaderValue)>,
     pub strip_request_headers: Vec<HeaderName>,
     hmac: Option<CompiledHmac>,
+    pub jwt: Option<Arc<CompiledJwtVerifier>>,
+    pub redis: Option<Arc<CompiledRedisAuth>>,
     pub passthrough_error_body: bool,
     cache: Option<Cache<[u8; 32], Arc<VerifiedAuthContext>>>,
     total_checks: AtomicU64,
     cache_hits: AtomicU64,
     coalesced_hits: AtomicU64,
+    jwt_local_hits: AtomicU64,
+    jwt_rejected: AtomicU64,
     upstream_calls: AtomicU64,
     denied: AtomicU64,
     errors: AtomicU64,
@@ -125,13 +138,30 @@ impl CompiledAuthPolicy {
             .map(HeaderName::from_str)
             .transpose()?;
 
-        let cache_key_headers = if cfg.cache_key_headers.is_empty() {
-            forward_headers.clone()
-        } else {
+        let jwt = cfg
+            .jwt
+            .as_ref()
+            .map(CompiledJwtVerifier::compile)
+            .transpose()?;
+        let redis = cfg
+            .redis
+            .as_ref()
+            .map(CompiledRedisAuth::compile)
+            .transpose()?;
+
+        let cache_key_headers = if !cfg.cache_key_headers.is_empty() {
             cfg.cache_key_headers
                 .iter()
                 .map(|h| HeaderName::from_str(h))
                 .collect::<std::result::Result<Vec<_>, _>>()?
+        } else if !forward_headers.is_empty() {
+            forward_headers.clone()
+        } else if let Some(j) = &jwt {
+            vec![j.header.clone()]
+        } else if let Some(r) = &redis {
+            vec![r.token_header.clone()]
+        } else {
+            Vec::new()
         };
 
         let copy_response_headers = cfg
@@ -164,6 +194,16 @@ impl CompiledAuthPolicy {
         }
         for (k, _) in &static_inject_headers {
             strip_set.insert(k.clone());
+        }
+        if let Some(j) = &jwt {
+            for (_, dst) in &j.claim_headers {
+                strip_set.insert(dst.clone());
+            }
+        }
+        if let Some(r) = &redis {
+            for (_, dst) in &r.json_headers {
+                strip_set.insert(dst.clone());
+            }
         }
         if let Some(h) = &hmac {
             strip_set.insert(h.header.clone());
@@ -199,11 +239,15 @@ impl CompiledAuthPolicy {
             static_inject_headers,
             strip_request_headers,
             hmac,
+            jwt,
+            redis,
             passthrough_error_body: cfg.passthrough_error_body,
             cache,
             total_checks: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             coalesced_hits: AtomicU64::new(0),
+            jwt_local_hits: AtomicU64::new(0),
+            jwt_rejected: AtomicU64::new(0),
             upstream_calls: AtomicU64::new(0),
             denied: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -216,11 +260,53 @@ impl CompiledAuthPolicy {
         }
     }
 
+    pub fn spawn_background_tasks(self: &Arc<Self>, shutdown_rx: watch::Receiver<bool>) {
+        if let Some(redis) = &self.redis {
+            let policy_weak = Arc::downgrade(self);
+            redis.spawn_invalidation_listener(self.name.clone(), shutdown_rx, move |payload| {
+                let Some(policy) = policy_weak.upgrade() else {
+                    return;
+                };
+                let Some(cache) = &policy.cache else {
+                    return;
+                };
+                if let Some(key_bytes) = decode_hex_32(payload) {
+                    // Surgical single-entry eviction when a 64-hex BLAKE3 cache key is published
+                    let cache_clone = cache.clone();
+                    tokio::spawn(async move {
+                        cache_clone.invalidate(&key_bytes).await;
+                    });
+                } else {
+                    // Broadcast purge (e.g. "*" or "purge")
+                    cache.invalidate_all();
+                }
+            });
+        }
+    }
+
     pub fn stats(&self) -> AuthPolicyStats {
+        let (redis_hits, redis_misses, redis_errors, pubsub_invalidations) =
+            if let Some(r) = &self.redis {
+                (
+                    r.hits.load(Ordering::Relaxed),
+                    r.misses.load(Ordering::Relaxed),
+                    r.errors.load(Ordering::Relaxed),
+                    r.invalidations.load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+
         AuthPolicyStats {
             total_checks: self.total_checks.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             coalesced_hits: self.coalesced_hits.load(Ordering::Relaxed),
+            jwt_local_hits: self.jwt_local_hits.load(Ordering::Relaxed),
+            jwt_rejected: self.jwt_rejected.load(Ordering::Relaxed),
+            redis_hits,
+            redis_misses,
+            redis_errors,
+            pubsub_invalidations,
             upstream_calls: self.upstream_calls.load(Ordering::Relaxed),
             denied: self.denied.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
@@ -255,35 +341,27 @@ impl CompiledAuthPolicy {
     ) -> AuthDecision {
         self.total_checks.fetch_add(1, Ordering::Relaxed);
 
-        let Some(cluster) = upstreams.get(&self.upstream_name) else {
-            self.errors.fetch_add(1, Ordering::Relaxed);
-            return AuthDecision::UpstreamError(format!(
-                "Auth upstream '{}' not found",
-                self.upstream_name
-            ));
-        };
-
         if let Some(cache) = &self.cache {
             let key = self.compute_cache_key(req_headers);
 
-            // Fast path: warm in-memory hit (sub-50µs, zero upstream I/O)
+            // Tier 1 Fast Path: warm in-memory Moka hit (< 50µs, zero external I/O)
             if let Some(cached) = cache.get(&key).await {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return AuthDecision::Allow(self.build_cached_outcome(&cached));
             }
 
-            // Singleflight coalescing: concurrent misses with identical key share 1 upstream call
+            // Singleflight coalescing: concurrent misses with identical key share 1 resolution
             let did_fetch = AtomicBool::new(false);
             let res = cache
                 .try_get_with(key, async {
                     did_fetch.store(true, Ordering::Relaxed);
                     match self
-                        .call_auth_upstream(
-                            cluster,
+                        .resolve_tiered(
                             req_headers,
                             original_uri,
                             request_id,
                             request_id_header,
+                            upstreams,
                         )
                         .await
                     {
@@ -324,12 +402,12 @@ impl CompiledAuthPolicy {
             }
         } else {
             match self
-                .call_auth_upstream(
-                    cluster,
+                .resolve_tiered(
                     req_headers,
                     original_uri,
                     request_id,
                     request_id_header,
+                    upstreams,
                 )
                 .await
             {
@@ -347,6 +425,174 @@ impl CompiledAuthPolicy {
                 }
             }
         }
+    }
+
+    /// 3-Tier auth resolution pipeline:
+    /// Tier 2a: Local JWT/JWKS verification (standalone or fail-fast prefilter)
+    /// Tier 2b: Direct Redis auth-context lookup (zero-PHP hit)
+    /// Tier 3:  Upstream HTTP subrequest fallback (e.g., auth-service `/api/internal/verify`)
+    async fn resolve_tiered(
+        &self,
+        req_headers: &HeaderMap,
+        original_uri: &str,
+        request_id: &HeaderValue,
+        request_id_header: &HeaderName,
+        upstreams: &UpstreamRegistry,
+    ) -> std::result::Result<(VerifiedAuthContext, bool), AuthFetchError> {
+        // --- Tier 2a: Local JWT / JWKS verification ---
+        let mut jwt_verified: Option<JwtVerified> = None;
+        if let Some(jwt) = &self.jwt {
+            match jwt.verify(req_headers).await {
+                Ok(v) => {
+                    if jwt.mode == JwtMode::Standalone {
+                        self.jwt_local_hits.fetch_add(1, Ordering::Relaxed);
+                        let ttl = clamp_ttl(self.cache_ttl, v.remaining_ttl);
+                        let expose_headers = vec![(
+                            HeaderName::from_static("x-auth-cache"),
+                            jwt.cache_header_value.clone(),
+                        )];
+                        return Ok((
+                            VerifiedAuthContext {
+                                inject_headers: v.headers,
+                                expose_headers,
+                                ttl,
+                            },
+                            !ttl.is_zero(),
+                        ));
+                    }
+                    jwt_verified = Some(v);
+                }
+                Err(JwtError::MissingToken) => {
+                    self.jwt_rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err(AuthFetchError::Denied(AuthDenied {
+                        status: StatusCode::UNAUTHORIZED,
+                        content_type: Some(HeaderValue::from_static("application/json")),
+                        body: Bytes::from_static(
+                            br#"{"error":"unauthorized","message":"Missing bearer token"}"#,
+                        ),
+                    }));
+                }
+                Err(JwtError::InvalidToken(reason)) => {
+                    self.jwt_rejected.fetch_add(1, Ordering::Relaxed);
+                    debug!(policy = %self.name, reason = %reason, "Local JWT verification rejected token");
+                    return Err(AuthFetchError::Denied(AuthDenied {
+                        status: StatusCode::UNAUTHORIZED,
+                        content_type: Some(HeaderValue::from_static("application/json")),
+                        body: Bytes::from_static(
+                            br#"{"error":"invalid_token","message":"Invalid or expired token"}"#,
+                        ),
+                    }));
+                }
+                Err(JwtError::JwksUnavailable(msg)) => {
+                    return Err(AuthFetchError::Upstream(msg));
+                }
+            }
+        }
+
+        let jwt_claims = jwt_verified.as_ref().map(|v| &v.claims);
+        let jwt_rem_ttl = jwt_verified.as_ref().and_then(|v| v.remaining_ttl);
+
+        // --- Tier 2b: Direct Redis auth-cache read ---
+        if let Some(redis) = &self.redis {
+            match redis.lookup(req_headers, jwt_claims).await {
+                RedisLookupResult::Hit(hit) => {
+                    let mut inject = jwt_verified
+                        .as_ref()
+                        .map(|v| v.headers.clone())
+                        .unwrap_or_default();
+                    merge_headers(&mut inject, hit.inject_headers);
+                    let ttl = clamp_ttl(self.cache_ttl, jwt_rem_ttl);
+                    let expose_headers = vec![(
+                        HeaderName::from_static("x-auth-cache"),
+                        redis.cache_header_value.clone(),
+                    )];
+                    return Ok((
+                        VerifiedAuthContext {
+                            inject_headers: inject,
+                            expose_headers,
+                            ttl,
+                        },
+                        !ttl.is_zero(),
+                    ));
+                }
+                RedisLookupResult::Miss => {
+                    if self.upstream_name.is_none() {
+                        return Err(AuthFetchError::Denied(AuthDenied {
+                            status: StatusCode::UNAUTHORIZED,
+                            content_type: Some(HeaderValue::from_static("application/json")),
+                            body: Bytes::from_static(br#"{"error":"unauthorized"}"#),
+                        }));
+                    }
+                }
+                RedisLookupResult::Error(e) => {
+                    warn!(policy = %self.name, error = %e, "Direct Redis auth lookup failed; falling back");
+                    if self.upstream_name.is_none() {
+                        return Err(AuthFetchError::Upstream(e));
+                    }
+                }
+            }
+        }
+
+        // --- Tier 3: Upstream HTTP subrequest fallback ---
+        let Some(upstream_name) = &self.upstream_name else {
+            return Err(AuthFetchError::Upstream(
+                "No fallback auth upstream configured".into(),
+            ));
+        };
+        let Some(path) = &self.path else {
+            return Err(AuthFetchError::Upstream(
+                "No fallback auth path configured".into(),
+            ));
+        };
+        let Some(cluster) = upstreams.get(upstream_name) else {
+            return Err(AuthFetchError::Upstream(format!(
+                "Auth upstream '{upstream_name}' not found"
+            )));
+        };
+
+        let (mut ctx, cacheable) = self
+            .call_auth_upstream(
+                cluster,
+                upstream_name,
+                path,
+                req_headers,
+                original_uri,
+                request_id,
+                request_id_header,
+            )
+            .await?;
+
+        if let Some(jv) = &jwt_verified {
+            let mut merged = jv.headers.clone();
+            merge_headers(&mut merged, ctx.inject_headers);
+            ctx.inject_headers = merged;
+            ctx.ttl = clamp_ttl(ctx.ttl, jwt_rem_ttl);
+        }
+
+        // Optional async write-through to Redis so all gateway replicas share the warm context
+        if cacheable {
+            if let Some(redis) = &self.redis {
+                if redis.write_through {
+                    let redis_clone = Arc::clone(redis);
+                    let headers_clone = req_headers.clone();
+                    let claims_clone = jwt_claims.cloned();
+                    let inject_clone = ctx.inject_headers.clone();
+                    let ttl_clone = ctx.ttl;
+                    tokio::spawn(async move {
+                        redis_clone
+                            .write_back(
+                                &headers_clone,
+                                claims_clone.as_ref(),
+                                &inject_clone,
+                                ttl_clone,
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+
+        Ok((ctx, cacheable))
     }
 
     fn build_fresh_outcome(&self, ctx: &VerifiedAuthContext) -> AuthOutcome {
@@ -412,9 +658,12 @@ impl CompiledAuthPolicy {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_auth_upstream(
         &self,
         cluster: &UpstreamCluster,
+        upstream_name: &str,
+        path: &str,
         req_headers: &HeaderMap,
         original_uri: &str,
         request_id: &HeaderValue,
@@ -428,15 +677,14 @@ impl CompiledAuthPolicy {
         for attempt in 0..max_attempts {
             let Some((node_idx, node)) = cluster.pick_node(excluded) else {
                 return Err(AuthFetchError::Upstream(format!(
-                    "No healthy nodes available for auth upstream '{}'",
-                    self.upstream_name
+                    "No healthy nodes available for auth upstream '{upstream_name}'"
                 )));
             };
 
             let _guard = node.enter_request();
             let started = Instant::now();
 
-            let uri = format!("http://{}{}", node.authority, self.path);
+            let uri = format!("http://{}{}", node.authority, path);
             let mut builder = Request::builder()
                 .method(self.method.clone())
                 .uri(&uri)
@@ -565,7 +813,6 @@ impl CompiledAuthPolicy {
                 }));
             }
 
-            // 5xx or unexpected error from auth service
             node.record_error(&cluster.circuit_breaker);
             return Err(AuthFetchError::Upstream(format!(
                 "Auth upstream returned unexpected status {}",
@@ -618,6 +865,26 @@ impl CompiledAuthPolicy {
     }
 }
 
+fn clamp_ttl(configured: Duration, jwt_remaining: Option<Duration>) -> Duration {
+    match jwt_remaining {
+        Some(rem) => configured.min(rem),
+        None => configured,
+    }
+}
+
+fn merge_headers(
+    base: &mut Vec<(HeaderName, HeaderValue)>,
+    overrides: Vec<(HeaderName, HeaderValue)>,
+) {
+    for (k, v) in overrides {
+        if let Some(existing) = base.iter_mut().find(|(ek, _)| *ek == k) {
+            existing.1 = v;
+        } else {
+            base.push((k, v));
+        }
+    }
+}
+
 fn compile_hmac(cfg: &HmacSignatureConfig) -> Result<CompiledHmac> {
     if cfg.secret.is_empty() {
         return Err(anyhow!("HMAC secret cannot be empty"));
@@ -655,6 +922,20 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = s.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 pub struct AuthRegistry {
     policies: HashMap<String, Arc<CompiledAuthPolicy>>,
 }
@@ -669,6 +950,12 @@ impl AuthRegistry {
             );
         }
         Ok(Self { policies })
+    }
+
+    pub fn spawn_background_tasks(&self, shutdown_rx: watch::Receiver<bool>) {
+        for policy in self.policies.values() {
+            policy.spawn_background_tasks(shutdown_rx.clone());
+        }
     }
 
     #[inline]

@@ -115,6 +115,30 @@ X-Permissions-Enforced = "0"
 # secret = "${GATEWAY_HMAC_SECRET}"
 # signed_headers = ["X-User-Id", "X-Partner-Id", "X-Section-Id", "X-Permissions"]
 
+# Optional Phase 2: Local JWT / JWKS verification (fail-fast "prefilter" or zero-upstream "standalone")
+# [auth.fcm_verify.jwt]
+# mode = "prefilter"                                  # "standalone" | "prefilter"
+# algorithm = "RS256"                                 # HS256/384/512, RS256/384/512, ES256/384, EdDSA
+# jwks_url = "http://auth-service:8000/.well-known/jwks.json"
+# issuers = ["fcm-auth"]
+# [auth.fcm_verify.jwt.claim_headers]
+# sub = "X-User-Id"
+
+# Optional Phase 2: Direct Redis auth-cache read + write-through + Pub/Sub invalidation
+# [auth.fcm_verify.redis]
+# url = "redis://redis:6379/0"
+# key_template = "auth:verify:{token_sha256}:{header:x-partner-id}:{header:x-section-id}"
+# timeout_ms = 150
+# write_through = true
+# write_ttl_secs = 60
+# invalidation_channel = "oxide:auth:invalidate"
+# [auth.fcm_verify.redis.json_headers]
+# user_id = "X-User-Id"
+# partner_id = "X-Partner-Id"
+# section_id = "X-Section-Id"
+# permissions = "X-Permissions"
+# features = "X-Features"
+
 # ---------------------------------------------------------------------------
 # Public Auth, Health & Webhook Routes
 # ---------------------------------------------------------------------------

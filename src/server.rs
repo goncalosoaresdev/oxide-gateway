@@ -568,6 +568,31 @@ fn build_prometheus_metrics(state: &GatewayState, snap: &RuntimeSnapshot) -> Res
         );
         let _ = writeln!(
             out,
+            "oxide_gateway_auth_jwt_local_hits_total{{policy=\"{policy}\"}} {}",
+            st.jwt_local_hits
+        );
+        let _ = writeln!(
+            out,
+            "oxide_gateway_auth_jwt_rejected_total{{policy=\"{policy}\"}} {}",
+            st.jwt_rejected
+        );
+        let _ = writeln!(
+            out,
+            "oxide_gateway_auth_redis_hits_total{{policy=\"{policy}\"}} {}",
+            st.redis_hits
+        );
+        let _ = writeln!(
+            out,
+            "oxide_gateway_auth_redis_misses_total{{policy=\"{policy}\"}} {}",
+            st.redis_misses
+        );
+        let _ = writeln!(
+            out,
+            "oxide_gateway_auth_pubsub_invalidations_total{{policy=\"{policy}\"}} {}",
+            st.pubsub_invalidations
+        );
+        let _ = writeln!(
+            out,
             "oxide_gateway_auth_upstream_calls_total{{policy=\"{policy}\"}} {}",
             st.upstream_calls
         );

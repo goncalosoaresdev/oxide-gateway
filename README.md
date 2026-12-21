@@ -12,7 +12,11 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
 
 ## Key Features
 
-- **In-Memory Auth Verification Cache + Singleflight Coalescing** — Caches `/api/internal/verify` responses in Rust RAM (`moka`) keyed by a **BLAKE3** hash of `(Authorization, X-Partner-Id, X-Section-Id)` (raw tokens are never stored in cache keys or logs). Concurrent bursts with the same token coalesce into **1** upstream auth call, honoring `Cache-Control: max-age` / `no-store` and surfacing `X-Auth-Cache: GATEWAY-HIT`.
+- **3-Tier Zero-PHP Auth Engine**
+  - **Tier 1 — In-Memory Moka Cache + Singleflight**: Caches verified auth contexts in Rust RAM keyed by a **BLAKE3** hash of `(Authorization, X-Partner-Id, X-Section-Id)` (raw tokens are never stored in cache keys or logs), coalescing concurrent bursts into **1** resolution (`X-Auth-Cache: GATEWAY-HIT`).
+  - **Tier 2a — Local JWT & JWKS Verification**: Validates `HS*` / `RS*` / `ES*` / `EdDSA` JWTs and auto-refreshing JWKS endpoints directly in Rust (`mode = "standalone"` for zero-dependency stateless auth, or `mode = "prefilter"` to reject invalid/expired tokens at the edge before touching Redis or PHP, emitting `X-Auth-Cache: JWT-LOCAL`).
+  - **Tier 2b — Direct Redis Auth Cache & Pub/Sub Invalidation**: Reads auth context JSON directly from Redis (`{token_sha256}`, `{token_blake3}`, `{header:...}`, `{jwt:...}` key templates, `X-Auth-Cache: REDIS-HIT`) with optional write-through and real-time Redis Pub/Sub invalidation across all gateway replicas.
+  - **Tier 3 — Upstream Subrequest Fallback**: Transparently falls back to `/api/internal/verify` on cache misses, honoring `Cache-Control: max-age` / `no-store`.
 - **Automatic Anti-Spoofing & Optional HMAC Context Signing** — Automatically strips untrusted client-supplied headers (`X-Gateway-Secret`, `X-User-Id`, `X-Permissions`, `X-Features`, etc.) before injecting verified auth headers, with optional HMAC-SHA256 signed context headers (`X-Gateway-Signature` + `X-Gateway-Timestamp`).
 - **Native OxidePHP Integration**
   - **HTTP/2 Cleartext (`h2c`) Upstream Multiplexing** — Multiplexes concurrent requests over persistent TCP connections with HPACK header compression directly to OxidePHP's Hyper HTTP/2 server.

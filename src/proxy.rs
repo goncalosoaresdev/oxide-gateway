@@ -36,7 +36,8 @@ impl RuntimeSnapshot {
         let request_id_header = HeaderName::from_str(&config.server.request_id_header)?;
 
         let (health_shutdown_tx, health_shutdown_rx) = watch::channel(false);
-        upstreams.spawn_health_checks(health_shutdown_rx);
+        upstreams.spawn_health_checks(health_shutdown_rx.clone());
+        auth.spawn_background_tasks(health_shutdown_rx);
 
         Ok(Self {
             config,
