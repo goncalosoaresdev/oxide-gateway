@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "oxide_gateway.main"
+    // libc only: the client address of an accepted socket and non-blocking Unix socket dials.
+    ffi: Ffi { symbols: ["getpeername", "socket", "connect", "fcntl", "setsockopt", "close"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

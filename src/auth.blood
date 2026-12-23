@@ -51,10 +51,6 @@ pub struct CompiledHmac {
     pub signed_headers: Vec<str>,
 }
 
-pub struct AuthSingleflightState {
-    pub inflight: Map<str, u64>,
-}
-
 pub struct CompiledAuthPolicy {
     pub name: str,
     pub upstream_name: Option<str>,
@@ -72,13 +68,15 @@ pub struct CompiledAuthPolicy {
     pub expose_response_headers: Vec<(str, str)>,
     pub static_inject_headers: Vec<HeaderPair>,
     pub strip_request_headers: Vec<str>,
+    /// Headers this policy asserts to PHP. Stripped from clients on every route, not just its own.
+    pub identity_headers: Vec<str>,
     pub hmac: Option<CompiledHmac>,
     pub jwt: Option<CompiledJwtVerifier>,
     pub redis: Option<std.sync.Shared<CompiledRedisAuth>>,
     pub passthrough_error_body: bool,
     pub cache_enabled: bool,
     pub cache: cache.ShardedCache<str, VerifiedAuthContext>,
-    pub sf: std.sync.Shared<std.sync.Mutex<AuthSingleflightState>>,
+    pub sf: std.sync.Shared<std.sync.Mutex<Flights>>,
     pub total_checks: ShardedCounter,
     pub cache_hits: ShardedCounter,
     pub coalesced_hits: std.sync.Atomic<u64>,
@@ -89,6 +87,8 @@ pub struct CompiledAuthPolicy {
     pub upstream_calls: std.sync.Atomic<u64>,
     pub denied: std.sync.Atomic<u64>,
     pub errors: std.sync.Atomic<u64>,
+    /// Bumped by every invalidation, so a check started before it is not cached after it.
+    pub epoch: std.sync.Atomic<u64>,
 }
 
 priv fn push_unique_lower(mut list: Vec<str>, name: str) {
@@ -233,6 +233,19 @@ pub fn compile_auth_policy(
         push_unique_lower(mut strip_request_headers, hm.timestamp_header.clone())
     }
 
+    let identity_headers: Vec<str> = Vec.new()
+    let own: u64 = 0u64
+    while own < strip_request_headers.len() {
+        let h: str = strip_request_headers[own].clone()
+        own += 1u64
+        let configured: bool = false
+        for c in cfg.strip_request_headers {
+            if eq_ci(trim_ascii(c), h) { configured = true }
+        }
+        // Routes without this policy may still need the client's own credentials.
+        if !configured && h != HDR_AUTHORIZATION && h != HDR_COOKIE { identity_headers.push(h) }
+    }
+
     let cache_enabled: bool = cfg.cache_ttl_secs > 0u64 && cache_key_headers.len() > 0u64
     let max_cap: u64 = std.num.max<u64>(cfg.cache_max_entries, 100u64)
     let ccfg: cache.Config = cache.Config {
@@ -288,15 +301,14 @@ pub fn compile_auth_policy(
         expose_response_headers,
         static_inject_headers,
         strip_request_headers,
+        identity_headers,
         hmac,
         jwt,
         redis: redis_auth,
         passthrough_error_body: cfg.passthrough_error_body,
         cache_enabled,
         cache: move store,
-        sf: std.sync.Shared.new_mutex<AuthSingleflightState>(AuthSingleflightState {
-            inflight: Map.new<str, u64>(),
-        }),
+        sf: std.sync.Shared.new_mutex<Flights>(new_flights()),
         total_checks: new_sharded_counter(),
         cache_hits: new_sharded_counter(),
         coalesced_hits: std.sync.Atomic.new<u64>(0u64),
@@ -307,13 +319,14 @@ pub fn compile_auth_policy(
         upstream_calls: std.sync.Atomic.new<u64>(0u64),
         denied: std.sync.Atomic.new<u64>(0u64),
         errors: std.sync.Atomic.new<u64>(0u64),
+        epoch: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
 pub fn release_auth_policy(move p: CompiledAuthPolicy) {
     let CompiledAuthPolicy { cache, sf, redis, jwt, .. } = move p
     cache.close()
-    std.sync.Shared.release_mutex<AuthSingleflightState>(move sf)
+    std.sync.Shared.release_mutex<Flights>(move sf)
     if move redis is .Some(rs) { rs.release() }
     if move jwt is .Some(jv) {
         let CompiledJwtVerifier { key_source, .. } = move jv
@@ -325,12 +338,14 @@ pub fn release_auth_policy(move p: CompiledAuthPolicy) {
 }
 
 pub fn auth_policy_purge_cache(policy: CompiledAuthPolicy) {
+    let _ = policy.epoch.fetch_add(1u64, std.sync.Ordering.AcqRel)
     if policy.cache_enabled {
         policy.cache.clear()
     }
 }
 
 pub fn auth_policy_invalidate_key_hex(policy: CompiledAuthPolicy, key_hex: str) {
+    let _ = policy.epoch.fetch_add(1u64, std.sync.Ordering.AcqRel)
     if !policy.cache_enabled { return }
     let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key_hex.clone())
     std.sync.Mutex.with<cache.Cache<str, VerifiedAuthContext>, ()>(
@@ -399,7 +414,7 @@ pub fn auth_compute_cache_key_hex(policy: CompiledAuthPolicy, req_headers: Vec<H
     hex_encode_lower(digest[0u64..32u64])
 }
 
-priv fn auth_cache_get(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> Option<VerifiedAuthContext> {
+pub fn auth_cache_get(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> Option<VerifiedAuthContext> {
     let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key.clone())
     let got: Option<VerifiedAuthContext> = std.sync.Mutex.with<cache.Cache<str, VerifiedAuthContext>, Option<VerifiedAuthContext>>(
         shard,
@@ -416,7 +431,7 @@ priv fn auth_cache_get(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> Opt
     }
 }
 
-priv fn auth_cache_put(policy: CompiledAuthPolicy, key: str, ctx: VerifiedAuthContext, now_ns: u64) {
+pub fn auth_cache_put(policy: CompiledAuthPolicy, key: str, ctx: VerifiedAuthContext, now_ns: u64) {
     let ttl_ns: u64 = ctx.ttl_secs * 1_000_000_000u64
     let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key.clone())
     let k: str = key.clone()
@@ -429,38 +444,12 @@ priv fn auth_cache_put(policy: CompiledAuthPolicy, key: str, ctx: VerifiedAuthCo
     )
 }
 
-priv fn auth_sf_try_claim(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> bool {
-    std.sync.Shared.with_mutex<AuthSingleflightState, bool>(
-        policy.sf,
-        |mut st: AuthSingleflightState| -> bool {
-            let ex: u64 = try { st.inflight.get(key.clone())? } catch { NotFound {} => 0u64 }
-            if ex > 0u64 && now_ns < ex + 10_000_000_000u64 {
-                false
-            } else {
-                st.inflight.insert(key.clone(), now_ns)
-                true
-            }
-        },
-    )
+pub fn auth_claim(policy: CompiledAuthPolicy, key: str, me: WaitRef) -> bool {
+    std.sync.Shared.with_mutex<Flights, bool>(policy.sf, |mut f: Flights| -> bool { flight_claim(mut f, key, me) })
 }
 
-priv fn auth_sf_release(policy: CompiledAuthPolicy, key: str) {
-    std.sync.Shared.with_mutex<AuthSingleflightState, ()>(
-        policy.sf,
-        |mut st: AuthSingleflightState| {
-            let _ = st.inflight.remove(key)
-        },
-    )
-}
-
-priv fn auth_sf_is_inflight(policy: CompiledAuthPolicy, key: str) -> bool {
-    std.sync.Shared.with_mutex<AuthSingleflightState, bool>(
-        policy.sf,
-        |mut st: AuthSingleflightState| -> bool {
-            let v: u64 = try { st.inflight.get(key.clone())? } catch { NotFound {} => 0u64 }
-            v > 0u64
-        },
-    )
+pub fn auth_finish(policy: CompiledAuthPolicy, key: str) -> Vec<WaitRef> {
+    std.sync.Shared.with_mutex<Flights, Vec<WaitRef>>(policy.sf, |mut f: Flights| -> Vec<WaitRef> { flight_finish(mut f, key) })
 }
 
 priv fn append_static_and_hmac(
@@ -508,7 +497,7 @@ priv fn compute_remaining_strip(policy: CompiledAuthPolicy, inject: Vec<HeaderPa
     out
 }
 
-priv fn build_auth_outcome(
+pub fn build_auth_outcome(
     policy: CompiledAuthPolicy,
     ctx: VerifiedAuthContext,
     from_cache: bool,
@@ -540,10 +529,15 @@ priv fn build_auth_outcome(
     }
 }
 
-priv enum AuthResolveResult {
-    CachedOk { ctx: VerifiedAuthContext, cacheable: bool },
-    Denied { denied: AuthDenied },
-    UpstreamErr { message: str },
+/// What the event loop must do next to authenticate a request. No tier blocks: the ones that need
+/// the network name the work and are resumed with its result.
+pub enum AuthStep {
+    Allow { ctx: VerifiedAuthContext, cacheable: bool },
+    Deny { denied: AuthDenied },
+    Error { message: str },
+    NeedJwks,
+    NeedRedis,
+    NeedUpstream,
 }
 
 priv fn merge_header_pairs(mut base: Vec<HeaderPair>, overrides: Vec<HeaderPair>) {
@@ -608,420 +602,126 @@ priv fn record_cc_skip(policy: CompiledAuthPolicy, cc: str, log_json: bool) need
     }
 }
 
-priv fn call_auth_upstream(
-    policy: CompiledAuthPolicy,
-    cluster: UpstreamCluster,
-    path: str,
-    req_headers: Vec<HeaderPair>,
-    original_uri: str,
-    request_id: str,
-    request_id_header: str,
-    log_json: bool,
-) -> AuthResolveResult needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let _ = policy.upstream_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
-
-    let n_nodes: u64 = std.num.max<u64>(cluster_node_count(cluster), 1u64)
-    let max_attempts: u64 = std.num.min<u64>(cluster.retries + 1u64, n_nodes)
-    let excluded: Option<u64> = Option.None
-
-    let attempt: u64 = 0u64
-    while attempt < max_attempts {
-        let now_ms: u64 = monotonic_ms()
-        let picked: PickOutcome = cluster_pick_node_with_backpressure(cluster, excluded, now_ms)
-        let (node_idx, node_shared) = match move picked {
-            PickOutcome.Selected { idx, node } => (idx, move node),
-            PickOutcome.Overloaded => return AuthResolveResult.UpstreamErr {
-                message: "Auth upstream overloaded",
-            },
-            PickOutcome.Unavailable => return AuthResolveResult.UpstreamErr {
-                message: "No healthy nodes available for auth upstream",
-            },
-        }
-        defer release_shared_node(move node_shared)
-
-        let hdrs: Vec<HeaderPair> = Vec.new()
-        headers_set(mut hdrs, request_id_header.clone(), request_id.clone())
-        headers_set(mut hdrs, HDR_X_OXIDE_DEADLINE_MS, "${policy.timeout_ms}")
-        headers_set(mut hdrs, HDR_CONTENT_LENGTH, "0")
-        let fi: u64 = 0u64
-        while fi < policy.forward_headers.len() {
-            let fnm: str = policy.forward_headers[fi].clone()
-            if headers_get(req_headers.clone(), fnm.clone()) is .Some(v) {
-                headers_set(mut hdrs, fnm, v)
-            }
-            fi += 1u64
-        }
-        if policy.original_uri_header is .Some(oh) {
-            headers_set(mut hdrs, oh.clone(), original_uri.clone())
-        }
-
-        let up_req: UpstreamRequest = UpstreamRequest {
-            method: policy.method.clone(),
-            path_and_query: path.clone(),
-            headers: hdrs,
-            body: Vec.new(),
-        }
-
-        let started_ns: u64 = monotonic_ns()
-        let resp_res: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
-            node_shared,
-            |node: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
-                let _ = node.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                sharded_inc(node.total_requests, attempt)
-                let r: Result<UpstreamResponse, UpstreamSendError> = try {
-                    Result.Ok(cluster_send_request(cluster, node, up_req, policy.timeout_ms)?)
-                } catch {
-                    err => Result.Err(err),
-                }
-                let _ = node.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
-                r
-            },
-        )
-
-        match resp_res {
-            Result.Err(_) => {
-                let err_ms: u64 = monotonic_ms()
-                std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                    node_record_error(node, cluster.circuit_breaker.clone(), err_ms)
-                })
-                excluded = Option.Some(node_idx)
-                attempt += 1u64
-                if attempt < max_attempts { continue }
-                return AuthResolveResult.UpstreamErr { message: "Auth upstream request failed" }
-            },
-            Result.Ok(resp) => {
-                if headers_get(resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(load_s) {
-                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                        node_apply_inband_load_header(node, load_s.clone())
-                    })
-                }
-                if resp.status == 503u16 && attempt + 1u64 < max_attempts {
-                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                        node_mark_draining(node)
-                    })
-                    excluded = Option.Some(node_idx)
-                    attempt += 1u64
-                    continue
-                }
-                let elapsed_us: u64 = (monotonic_ns() - started_ns) / 1000u64
-                if resp.status >= 200u16 && resp.status < 300u16 {
-                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                        node_record_success(node, elapsed_us)
-                    })
-                    let (cacheable, ttl_secs) = compute_upstream_auth_ttl(policy, resp.headers.clone(), log_json)
-                    let inject_headers: Vec<HeaderPair> = Vec.new()
-                    let ci: u64 = 0u64
-                    while ci < policy.copy_response_headers.len() {
-                        let (src, dst) = policy.copy_response_headers[ci].clone()
-                        if headers_get(resp.headers.clone(), src) is .Some(v) {
-                            inject_headers.push(HeaderPair { name: dst, value: v })
-                        }
-                        ci += 1u64
-                    }
-                    let expose_headers: Vec<HeaderPair> = Vec.new()
-                    let ei: u64 = 0u64
-                    while ei < policy.expose_response_headers.len() {
-                        let (src, dst) = policy.expose_response_headers[ei].clone()
-                        if headers_get(resp.headers.clone(), src) is .Some(v) {
-                            expose_headers.push(HeaderPair { name: dst, value: v })
-                        }
-                        ei += 1u64
-                    }
-                    let now_ns: u64 = monotonic_ns()
-                    return AuthResolveResult.CachedOk {
-                        ctx: VerifiedAuthContext {
-                            inject_headers,
-                            expose_headers,
-                            ttl_secs,
-                            expires_at_ns: now_ns + ttl_secs * 1_000_000_000u64,
-                        },
-                        cacheable,
-                    }
-                }
-                if resp.status == 401u16 || resp.status == 403u16 {
-                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                        node_record_success(node, elapsed_us)
-                    })
-                    let ct: Option<str> = headers_get(resp.headers, HDR_CONTENT_TYPE)
-                    let body: Vec<u8> = if policy.passthrough_error_body && resp.body.len() > 0u64 {
-                        resp.body
-                    } else if resp.status == 401u16 {
-                        std.bytes.of_str("{\"error\":\"unauthorized\"}")
-                    } else {
-                        std.bytes.of_str("{\"error\":\"forbidden\"}")
-                    }
-                    return AuthResolveResult.Denied {
-                        denied: AuthDenied { status: resp.status, content_type: ct, body },
-                    }
-                }
-                let err_ms2: u64 = monotonic_ms()
-                std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
-                    node_record_error(node, cluster.circuit_breaker.clone(), err_ms2)
-                })
-                return AuthResolveResult.UpstreamErr {
-                    message: "Auth upstream returned unexpected status ${resp.status}",
-                }
-            },
-        }
-    }
-
-    AuthResolveResult.UpstreamErr { message: "Exhausted auth upstream retries" }
+priv fn json_denied(status: u16, body: str) -> AuthStep {
+    AuthStep.Deny { denied: AuthDenied { status, content_type: Option.Some("application/json"), body: std.bytes.of_str(body) } }
 }
 
-priv fn resolve_tiered(
-    policy: CompiledAuthPolicy,
-    req_headers: Vec<HeaderPair>,
-    original_uri: str,
-    request_id: str,
-    request_id_header: str,
-    upstreams: Vec<std.sync.Shared<UpstreamCluster>>,
-    log_json: bool,
-) -> AuthResolveResult needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
-    // Tier 2a: Local JWT / JWKS verification
-    let jwt_verified: Option<JwtVerified> = Option.None
-    if policy.jwt is .Some(jv) {
-        match jwt_verify_headers(jv, req_headers.clone()) {
-            JwtVerifyResult.Ok { verified } => {
-                if jv.mode == JwtMode.Standalone {
-                    let _ = policy.jwt_local_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                    let ttl_s: u64 = clamp_ttl_secs(policy.cache_ttl_secs, verified.remaining_ttl_secs)
-                    let expose: Vec<HeaderPair> = [HeaderPair { name: HDR_X_AUTH_CACHE, value: jv.cache_header_value.clone() }]
-                    let now_ns: u64 = monotonic_ns()
-                    return AuthResolveResult.CachedOk {
-                        ctx: VerifiedAuthContext {
-                            inject_headers: verified.headers,
-                            expose_headers: expose,
-                            ttl_secs: ttl_s,
-                            expires_at_ns: now_ns + ttl_s * 1_000_000_000u64,
-                        },
-                        cacheable: ttl_s > 0u64,
-                    }
-                }
-                jwt_verified = Option.Some(verified)
-            },
-            JwtVerifyResult.MissingToken => {
-                let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                return AuthResolveResult.Denied {
-                    denied: AuthDenied {
-                        status: 401u16,
-                        content_type: Option.Some("application/json"),
-                        body: std.bytes.of_str("{\"error\":\"unauthorized\",\"message\":\"Missing bearer token\"}"),
-                    },
-                }
-            },
-            JwtVerifyResult.InvalidToken { .. } => {
-                let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                return AuthResolveResult.Denied {
-                    denied: AuthDenied {
-                        status: 401u16,
-                        content_type: Option.Some("application/json"),
-                        body: std.bytes.of_str("{\"error\":\"invalid_token\",\"message\":\"Invalid or expired token\"}"),
-                    },
-                }
-            },
-            JwtVerifyResult.JwksUnavailable { message } => {
-                return AuthResolveResult.UpstreamErr { message }
-            },
-        }
-    }
-
-    let jwt_claims: Option<std.json.Value> = match jwt_verified.clone() {
-        .Some(v) => Option.Some(v.claims),
-        .None => Option.None,
-    }
-    let jwt_rem_ttl: Option<u64> = match jwt_verified.clone() {
-        .Some(v) => v.remaining_ttl_secs,
-        .None => Option.None,
-    }
-
-    // Tier 2b: Direct Redis auth-cache read
-    if policy.redis is .Some(rs) {
-        let (rlookup, r_hdr_val) = std.sync.Shared.with<CompiledRedisAuth, (RedisLookupResult, str)>(
-            rs,
-            |ra: CompiledRedisAuth| -> (RedisLookupResult, str) {
-                (redis_lookup(ra, req_headers.clone(), jwt_claims.clone()), ra.cache_header_value.clone())
-            },
-        )
-        match rlookup {
-            RedisLookupResult.Hit { hit } => {
-                let inject: Vec<HeaderPair> = match jwt_verified.clone() {
-                    .Some(v) => v.headers,
-                    .None => Vec.new(),
-                }
-                merge_header_pairs(mut inject, hit.inject_headers)
-                let ttl_s: u64 = clamp_ttl_secs(policy.cache_ttl_secs, jwt_rem_ttl)
-                let expose: Vec<HeaderPair> = [HeaderPair { name: HDR_X_AUTH_CACHE, value: r_hdr_val }]
-                let now_ns: u64 = monotonic_ns()
-                return AuthResolveResult.CachedOk {
-                    ctx: VerifiedAuthContext {
-                        inject_headers: inject,
-                        expose_headers: expose,
-                        ttl_secs: ttl_s,
-                        expires_at_ns: now_ns + ttl_s * 1_000_000_000u64,
-                    },
-                    cacheable: ttl_s > 0u64,
-                }
-            },
-            RedisLookupResult.Miss => {
-                if policy.upstream_idx is .None {
-                    return AuthResolveResult.Denied {
-                        denied: AuthDenied {
-                            status: 401u16,
-                            content_type: Option.Some("application/json"),
-                            body: std.bytes.of_str("{\"error\":\"unauthorized\"}"),
-                        },
-                    }
-                }
-            },
-            RedisLookupResult.Error { message } => {
-                if policy.upstream_idx is .None {
-                    return AuthResolveResult.UpstreamErr { message }
-                }
-            },
-        }
-    }
-
-    // Tier 3: Upstream HTTP subrequest fallback
-    let .Some(up_idx) = policy.upstream_idx else {
-        return AuthResolveResult.UpstreamErr { message: "No fallback auth upstream configured" }
-    }
-    let .Some(path) = policy.path.clone() else {
-        return AuthResolveResult.UpstreamErr { message: "No fallback auth path configured" }
-    }
-    if up_idx >= upstreams.len() {
-        return AuthResolveResult.UpstreamErr { message: "Auth upstream index out of range" }
-    }
-
-    let up_res: AuthResolveResult = std.sync.Shared.with<UpstreamCluster, AuthResolveResult>(
-        upstreams[up_idx],
-        |cluster: UpstreamCluster| -> AuthResolveResult {
-            call_auth_upstream(
-                policy,
-                cluster,
-                path,
-                req_headers.clone(),
-                original_uri,
-                request_id,
-                request_id_header,
-                log_json,
-            )
+priv fn allow_for(inject: Vec<HeaderPair>, expose: Vec<HeaderPair>, ttl_secs: u64, cacheable: bool) -> AuthStep needs { std.sys.Clock } {
+    AuthStep.Allow {
+        ctx: VerifiedAuthContext {
+            inject_headers: inject.clone(),
+            expose_headers: expose.clone(),
+            ttl_secs,
+            expires_at_ns: monotonic_ns() + ttl_secs * 1_000_000_000u64,
         },
-    )
-
-    match up_res {
-        AuthResolveResult.CachedOk { ctx, cacheable } => {
-            let final_ctx: VerifiedAuthContext = ctx
-            if jwt_verified is .Some(jv) {
-                let merged: Vec<HeaderPair> = jv.headers
-                merge_header_pairs(mut merged, final_ctx.inject_headers)
-                let new_ttl: u64 = clamp_ttl_secs(final_ctx.ttl_secs, jwt_rem_ttl)
-                let now_ns: u64 = monotonic_ns()
-                final_ctx = VerifiedAuthContext {
-                    inject_headers: merged,
-                    expose_headers: final_ctx.expose_headers,
-                    ttl_secs: new_ttl,
-                    expires_at_ns: now_ns + new_ttl * 1_000_000_000u64,
-                }
-            }
-            if cacheable {
-                if policy.redis is .Some(rs) {
-                    std.sync.Shared.with<CompiledRedisAuth, ()>(rs, |ra: CompiledRedisAuth| {
-                        if ra.write_through {
-                            redis_write_back(ra, req_headers.clone(), jwt_claims.clone(), final_ctx.inject_headers.clone(), final_ctx.ttl_secs)
-                        }
-                    })
-                }
-            }
-            AuthResolveResult.CachedOk { ctx: final_ctx, cacheable }
-        },
-        other => other,
+        cacheable: cacheable && ttl_secs > 0u64,
     }
 }
 
-pub fn auth_verify(
+priv fn after_jwt(policy: CompiledAuthPolicy) -> AuthStep {
+    if policy.redis is .Some(_) { AuthStep.NeedRedis } else { after_redis(policy) }
+}
+
+priv fn after_redis(policy: CompiledAuthPolicy) -> AuthStep {
+    if policy.upstream_idx is .None || policy.path is .None {
+        AuthStep.Error { message: "No fallback auth upstream configured" }
+    } else {
+        AuthStep.NeedUpstream
+    }
+}
+
+/// Tier 2a: local JWT verification. Fills `jwt` when the policy only uses it as a prefilter.
+pub fn auth_tier_jwt(policy: CompiledAuthPolicy, req_headers: Vec<HeaderPair>, mut jwt: Option<JwtVerified>) -> AuthStep needs { std.sys.Clock } {
+    let .Some(jv) = policy.jwt else { return after_jwt(policy) }
+    match jwt_verify_headers(jv, req_headers) {
+        JwtVerifyResult.Ok { verified } => {
+            if jv.mode == JwtMode.Standalone {
+                let _ = policy.jwt_local_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let ttl: u64 = clamp_ttl_secs(policy.cache_ttl_secs, verified.remaining_ttl_secs)
+                return allow_for(verified.headers, [HeaderPair { name: HDR_X_AUTH_CACHE, value: jv.cache_header_value.clone() }], ttl, true)
+            }
+            jwt = Option.Some(verified)
+            after_jwt(policy)
+        },
+        JwtVerifyResult.MissingToken => {
+            let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            json_denied(401u16, "{\"error\":\"unauthorized\",\"message\":\"Missing bearer token\"}")
+        },
+        JwtVerifyResult.InvalidToken { .. } => {
+            let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            json_denied(401u16, "{\"error\":\"invalid_token\",\"message\":\"Invalid or expired token\"}")
+        },
+        JwtVerifyResult.JwksUnavailable { message } => AuthStep.Error { message },
+        JwtVerifyResult.NeedKeys => AuthStep.NeedJwks,
+    }
+}
+
+priv fn jwt_headers(jwt: Option<JwtVerified>) -> Vec<HeaderPair> {
+    if jwt is .Some(v) { v.headers.clone() } else { Vec.new() }
+}
+
+priv fn jwt_ttl(jwt: Option<JwtVerified>) -> Option<u64> {
+    if jwt is .Some(v) { v.remaining_ttl_secs } else { Option.None }
+}
+
+/// Tier 2b: the answer of a direct Redis read.
+pub fn auth_tier_redis(policy: CompiledAuthPolicy, jwt: Option<JwtVerified>, res: RedisLookupResult) -> AuthStep needs { std.sys.Clock } {
+    match res {
+        RedisLookupResult.Hit { hit } => {
+            let inject: Vec<HeaderPair> = jwt_headers(jwt)
+            merge_header_pairs(mut inject, hit.inject_headers)
+            let marker: str = if policy.redis is .Some(rs) {
+                std.sync.Shared.with<CompiledRedisAuth, str>(rs, |r: CompiledRedisAuth| -> str { r.cache_header_value.clone() })
+            } else { "" }
+            allow_for(inject, [HeaderPair { name: HDR_X_AUTH_CACHE, value: marker }], clamp_ttl_secs(policy.cache_ttl_secs, jwt_ttl(jwt)), true)
+        },
+        RedisLookupResult.Miss => {
+            if policy.upstream_idx is .None { json_denied(401u16, "{\"error\":\"unauthorized\"}") } else { after_redis(policy) }
+        },
+        RedisLookupResult.Error { message } => {
+            if policy.upstream_idx is .None { AuthStep.Error { message: message.clone() } } else { after_redis(policy) }
+        },
+    }
+}
+
+/// The header lines of the auth subrequest (tier 3).
+pub fn auth_subrequest_headers(policy: CompiledAuthPolicy, req_headers: Vec<HeaderPair>, original_uri: str) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(policy.forward_headers.len() + 1u64)
+    for f in policy.forward_headers {
+        if headers_get(req_headers, f) is .Some(v) { out.push(HeaderPair { name: f.clone(), value: v }) }
+    }
+    if policy.original_uri_header is .Some(h) { headers_set(mut out, h.clone(), original_uri.clone()) }
+    out
+}
+
+/// Tier 3: the answer of the auth service.
+pub fn auth_tier_upstream(
     policy: CompiledAuthPolicy,
-    req_headers: Vec<HeaderPair>,
-    original_uri: str,
-    request_id: str,
-    request_id_header: str,
-    upstreams: Vec<std.sync.Shared<UpstreamCluster>>,
-    stripe: u64,
+    jwt: Option<JwtVerified>,
+    status: u16,
+    resp_headers: Vec<HeaderPair>,
+    body: [u8],
     log_json: bool,
-) -> AuthDecision needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
-    sharded_inc(policy.total_checks, stripe)
-
-    if !policy.cache_enabled {
-        return match resolve_tiered(policy, req_headers, original_uri, request_id, request_id_header, upstreams, log_json) {
-            AuthResolveResult.CachedOk { ctx, .. } => AuthDecision.Allow {
-                outcome: build_auth_outcome(policy, ctx, false),
-            },
-            AuthResolveResult.Denied { denied } => {
-                let _ = policy.denied.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                AuthDecision.Deny { denied }
-            },
-            AuthResolveResult.UpstreamErr { message } => {
-                let _ = policy.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                AuthDecision.UpstreamError { message }
-            },
+) -> AuthStep needs { std.sys.Clock, std.sys.Stdio } {
+    if status >= 200u16 && status < 300u16 {
+        let (cacheable, ttl) = compute_upstream_auth_ttl(policy, resp_headers, log_json)
+        let inject: Vec<HeaderPair> = jwt_headers(jwt)
+        for pair in policy.copy_response_headers {
+            let (src, dst) = pair
+            if headers_get(resp_headers, src) is .Some(v) { headers_set(mut inject, dst.clone(), v) }
         }
-    }
-
-    let key: str = auth_compute_cache_key_hex(policy, req_headers.clone())
-    let now_ns: u64 = monotonic_ns()
-
-    // Tier 1 Fast Path: warm in-memory RAM hit
-    if auth_cache_get(policy, key.clone(), now_ns) is .Some(cached) {
-        sharded_inc(policy.cache_hits, stripe)
-        return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
-    }
-
-    // Singleflight coalescing: wait briefly if another task is already fetching the exact same key
-    if !auth_sf_try_claim(policy, key.clone(), now_ns) {
-        let wait_deadline_ns: u64 = now_ns + policy.timeout_ms * 1_000_000u64
-        while monotonic_ns() < wait_deadline_ns {
-            std.time.sleep(std.time.millis(2i64))
-            let cur_ns: u64 = monotonic_ns()
-            if auth_cache_get(policy, key.clone(), cur_ns) is .Some(cached) {
-                let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
-            }
-            if !auth_sf_is_inflight(policy, key.clone()) {
-                break
-            }
+        let expose: Vec<HeaderPair> = Vec.new()
+        for pair in policy.expose_response_headers {
+            let (src, dst) = pair
+            if headers_get(resp_headers, src) is .Some(v) { expose.push(HeaderPair { name: dst.clone(), value: v }) }
         }
-        // Leader finished without caching (e.g. denied or no-store) or timed out; re-check cache once
-        let cur2: u64 = monotonic_ns()
-        if auth_cache_get(policy, key.clone(), cur2) is .Some(cached) {
-            let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
+        return allow_for(inject, expose, clamp_ttl_secs(ttl, jwt_ttl(jwt)), cacheable)
+    }
+    if status == 401u16 || status == 403u16 {
+        if policy.passthrough_error_body && body.len() > 0u64 {
+            return AuthStep.Deny { denied: AuthDenied { status, content_type: headers_get(resp_headers, HDR_CONTENT_TYPE), body: body.to_vec() } }
         }
-        // Try claiming leadership now
-        let _ = auth_sf_try_claim(policy, key.clone(), cur2)
+        return json_denied(status, if status == 401u16 { "{\"error\":\"unauthorized\"}" } else { "{\"error\":\"forbidden\"}" })
     }
-
-    defer auth_sf_release(policy, key.clone())
-
-    // Double-check after winning leadership
-    let now2: u64 = monotonic_ns()
-    if auth_cache_get(policy, key.clone(), now2) is .Some(cached) {
-        let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
-    }
-
-    match resolve_tiered(policy, req_headers, original_uri, request_id, request_id_header, upstreams, log_json) {
-        AuthResolveResult.CachedOk { ctx, cacheable } => {
-            if cacheable && ctx.ttl_secs > 0u64 {
-                auth_cache_put(policy, key, ctx.clone(), monotonic_ns())
-            }
-            AuthDecision.Allow { outcome: build_auth_outcome(policy, ctx, false) }
-        },
-        AuthResolveResult.Denied { denied } => {
-            let _ = policy.denied.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            AuthDecision.Deny { denied }
-        },
-        AuthResolveResult.UpstreamErr { message } => {
-            let _ = policy.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            AuthDecision.UpstreamError { message }
-        },
-    }
+    AuthStep.Error { message: "Auth upstream returned unexpected status $status" }
 }

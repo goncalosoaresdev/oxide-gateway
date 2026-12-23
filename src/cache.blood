@@ -40,7 +40,7 @@ pub enum EdgeCacheLookup {
 pub struct TagIndexState {
     pub tags: Map<str, Vec<str>>,
     pub revalidating: Map<str, bool>,
-    pub inflight_keys: Map<str, u64>,
+    pub flights: Flights,
 }
 
 pub struct RouteEdgeCache {
@@ -59,6 +59,8 @@ pub struct RouteEdgeCache {
     pub coalesced_hits: std.sync.Atomic<u64>,
     pub misses: std.sync.Atomic<u64>,
     pub tag_purges: std.sync.Atomic<u64>,
+    /// Bumped by every purge, so a response fetched before the purge is never stored after it.
+    pub epoch: std.sync.Atomic<u64>,
 }
 
 pub fn new_route_edge_cache(route_idx: u64, cfg: RouteCacheConfig) -> RouteEdgeCache fails { ConfigError } {
@@ -97,13 +99,14 @@ pub fn new_route_edge_cache(route_idx: u64, cfg: RouteCacheConfig) -> RouteEdgeC
         meta: std.sync.Shared.new_mutex<TagIndexState>(TagIndexState {
             tags: Map.new<str, Vec<str>>(),
             revalidating: Map.new<str, bool>(),
-            inflight_keys: Map.new<str, u64>(),
+            flights: new_flights(),
         }),
         hits: new_sharded_counter(),
         stale_hits: new_sharded_counter(),
         coalesced_hits: std.sync.Atomic.new<u64>(0u64),
         misses: std.sync.Atomic.new<u64>(0u64),
         tag_purges: std.sync.Atomic.new<u64>(0u64),
+        epoch: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
@@ -306,32 +309,12 @@ pub fn edge_cache_clear_revalidating(ec: RouteEdgeCache, key: str) {
     })
 }
 
-/// Singleflight leader claim: returns `true` if caller won leadership and should fetch upstream;
-/// returns `false` if another caller is already fetching `key`.
-pub fn edge_cache_try_claim_singleflight(ec: RouteEdgeCache, key: str, now_ns: u64) -> bool {
-    std.sync.Shared.with_mutex<TagIndexState, bool>(ec.meta, |mut m: TagIndexState| -> bool {
-        let existing: u64 = try { m.inflight_keys.get(key.clone())? } catch { NotFound {} => 0u64 }
-        // Guard against stuck entries older than 30s
-        if existing > 0u64 && now_ns < existing + 30_000_000_000u64 {
-            false
-        } else {
-            m.inflight_keys.insert(key.clone(), now_ns)
-            true
-        }
-    })
+pub fn edge_cache_claim(ec: RouteEdgeCache, key: str, me: WaitRef) -> bool {
+    std.sync.Shared.with_mutex<TagIndexState, bool>(ec.meta, |mut m: TagIndexState| -> bool { flight_claim(mut m.flights, key, me) })
 }
 
-pub fn edge_cache_release_singleflight(ec: RouteEdgeCache, key: str) {
-    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
-        let _ = m.inflight_keys.remove(key)
-    })
-}
-
-pub fn edge_cache_is_inflight(ec: RouteEdgeCache, key: str) -> bool {
-    std.sync.Shared.with_mutex<TagIndexState, bool>(ec.meta, |mut m: TagIndexState| -> bool {
-        let v: u64 = try { m.inflight_keys.get(key.clone())? } catch { NotFound {} => 0u64 }
-        v > 0u64
-    })
+pub fn edge_cache_finish(ec: RouteEdgeCache, key: str) -> Vec<WaitRef> {
+    std.sync.Shared.with_mutex<TagIndexState, Vec<WaitRef>>(ec.meta, |mut m: TagIndexState| -> Vec<WaitRef> { flight_finish(mut m.flights, key) })
 }
 
 pub fn edge_cache_register_tags(ec: RouteEdgeCache, key: str, raw_tags: str) {
@@ -363,6 +346,7 @@ priv fn vec_has_str(v: Vec<str>, s: str) -> bool {
 }
 
 pub fn edge_cache_purge_tags(ec: RouteEdgeCache, tags: Vec<str>) -> u64 {
+    let _ = ec.epoch.fetch_add(1u64, std.sync.Ordering.AcqRel)
     let has_wild: bool = false
     let ti: u64 = 0u64
     while ti < tags.len() {
@@ -413,6 +397,7 @@ pub fn edge_cache_purge_tags(ec: RouteEdgeCache, tags: Vec<str>) -> u64 {
 }
 
 pub fn edge_cache_purge_all(ec: RouteEdgeCache) {
+    let _ = ec.epoch.fetch_add(1u64, std.sync.Ordering.AcqRel)
     ec.store.clear()
     std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
         m.tags = Map.new<str, Vec<str>>()
@@ -427,6 +412,8 @@ pub fn edge_cache_response_ttl_policy(
 ) -> Option<CacheTtlPolicy> {
     if status != 200u16 { return Option.None }
     if headers_contains(headers.clone(), HDR_SET_COOKIE) { return Option.None }
+    // The key does not include Accept-Encoding: storing one client's coding would serve it to all.
+    if headers_contains(headers, HDR_CONTENT_ENCODING) { return Option.None }
     if headers_get(headers.clone(), HDR_CONTENT_TYPE) is .Some(ct) {
         if starts_with_ci(ct, "text/event-stream") { return Option.None }
     }

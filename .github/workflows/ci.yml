@@ -76,3 +76,6 @@ jobs:
       - name: Smoke-test config validation in container
         run: |
           docker run --rm -e GATEWAY_SECRET=ci-test-secret oxide-gateway:ci --check-config
+
+      - name: Integration tests against real OxidePHP
+        run: tests/integration/run.sh

@@ -1,6 +1,6 @@
 namespace oxide_gateway
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     provide { std.tasks.PoolTasks } {
         let cli: CliOptions = parse_cli()
         if cli.exit_immediately {

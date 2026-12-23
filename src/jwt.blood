@@ -28,6 +28,8 @@ pub struct JwkEntry {
 pub struct JwksState {
     pub keys: Vec<JwkEntry>,
     pub fetched_at_ms: u64,
+    pub attempt_ms: u64,
+    pub fetching: bool,
 }
 
 pub struct JwksCache {
@@ -52,6 +54,8 @@ pub enum JwtVerifyResult {
     MissingToken,
     InvalidToken { reason: str },
     JwksUnavailable { message: str },
+    /// The signing key is not cached: run [[jwks_refresh]] off the event loop and verify again.
+    NeedKeys,
 }
 
 pub struct CompiledJwtVerifier {
@@ -352,7 +356,7 @@ pub fn compile_jwt_verifier(cfg: JwtAuthConfig) -> CompiledJwtVerifier needs { s
         let ttl_ms: u64 = std.num.max<u64>(cfg.jwks_refresh_secs, 10u64) * 1000u64
         let st: std.sync.Shared<std.sync.Mutex<JwksState>> = std.sync.Shared.new_mutex<JwksState>(JwksState {
             keys: Vec.new(),
-            fetched_at_ms: 0u64,
+            fetched_at_ms: 0u64, attempt_ms: 0u64, fetching: false,
         })
         JwtKeySource.Jwks { cache: JwksCache { url: url.clone(), refresh_ttl_ms: ttl_ms, state: move st } }
     } else {
@@ -457,18 +461,14 @@ priv fn parse_jwk_entry(jwk: std.json.Value) -> Option<JwkEntry> {
     Option.None
 }
 
+/// A `kid` that is not in the set never falls back to another key.
 priv fn jwks_lookup_in_list(keys: Vec<JwkEntry>, kid: Option<str>) -> Option<JwtKeyMaterial> {
-    if keys.len() == 0u64 { return Option.None }
-    if kid is .Some(want) {
-        let i: u64 = 0u64
-        while i < keys.len() {
-            if keys[i].kid == Option.Some(want.clone()) {
-                return Option.Some(keys[i].key.clone())
-            }
-            i += 1u64
-        }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if kid is .None || keys[i].kid == kid { return Option.Some(keys[i].key.clone()) }
+        i += 1u64
     }
-    Option.Some(keys[0u64].key.clone())
+    Option.None
 }
 
 priv fn jwks_fetch_http(url: str) -> Vec<JwkEntry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { ConfigError } {
@@ -514,46 +514,57 @@ priv fn jwks_fetch_http(url: str) -> Vec<JwkEntry> needs { std.sys.Net, std.sys.
     out
 }
 
-priv fn jwks_resolve_key(cache: JwksCache, kid: Option<str>) -> Result<JwtKeyMaterial, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
-{
-    let now_ms: u64 = monotonic_ms()
-    let cached: Option<JwtKeyMaterial> = std.sync.Shared.with_mutex<JwksState, Option<JwtKeyMaterial>>(
-        cache.state,
-        |mut st: JwksState| -> Option<JwtKeyMaterial> {
-            if st.fetched_at_ms > 0u64 && now_ms < st.fetched_at_ms + cache.refresh_ttl_ms {
-                jwks_lookup_in_list(st.keys.clone(), kid.clone())
-            } else {
-                Option.None
-            }
-        },
-    )
-    if cached is .Some(k) { return Result.Ok(k) }
+/// Unknown `kid`s trigger at most one refresh in this interval, so forged tokens cannot hammer the issuer.
+const JWKS_RETRY_MS: u64 = 10_000u64
 
-    let fresh: Vec<JwkEntry> = try {
-        jwks_fetch_http(cache.url.clone())?
-    } catch {
-        ConfigError { message } => return Result.Err(message),
+enum KeyLookup { Found { key: JwtKeyMaterial }, Unknown, NeedKeys, Unavailable }
+
+priv fn jwks_cached_key(cache: JwksCache, kid: Option<str>) -> KeyLookup needs { std.sys.Clock } {
+    let now_ms: u64 = std.num.max<u64>(monotonic_ms(), 1u64)
+    std.sync.Shared.with_mutex<JwksState, KeyLookup>(cache.state, |mut st: JwksState| -> KeyLookup {
+        let may_fetch: bool = st.attempt_ms == 0u64 || now_ms >= st.attempt_ms + JWKS_RETRY_MS
+        let expired: bool = st.fetched_at_ms == 0u64 || now_ms >= st.fetched_at_ms + cache.refresh_ttl_ms
+        if (expired && may_fetch) || (st.fetching && st.keys.len() == 0u64) { return KeyLookup.NeedKeys }
+        if jwks_lookup_in_list(st.keys, kid) is .Some(key) { return KeyLookup.Found { key } }
+        if may_fetch { return KeyLookup.NeedKeys }
+        if st.keys.len() == 0u64 { KeyLookup.Unavailable } else { KeyLookup.Unknown }
+    })
+}
+
+/// Fetches the key set. Blocks, so it only runs on an offload worker. A failed fetch keeps the old keys.
+pub fn jwks_refresh(cache: JwksCache) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let give_up: u64 = monotonic_ms() + 4_000u64
+    loop {
+        let now_ms: u64 = std.num.max<u64>(monotonic_ms(), 1u64)
+        // 0 = fetch here, 1 = just refreshed, 2 = another worker is fetching
+        let turn: u8 = std.sync.Shared.with_mutex<JwksState, u8>(cache.state, |mut st: JwksState| -> u8 {
+            if st.fetching { return 2u8 }
+            if st.attempt_ms > 0u64 && now_ms < st.attempt_ms + 1_000u64 { return 1u8 }
+            st.fetching = true
+            0u8
+        })
+        if turn == 1u8 || now_ms >= give_up { return }
+        if turn == 0u8 { break }
+        std.time.sleep(std.time.millis(5i64))
     }
-    let now2: u64 = monotonic_ms()
-    let resolved: Option<JwtKeyMaterial> = std.sync.Shared.with_mutex<JwksState, Option<JwtKeyMaterial>>(
-        cache.state,
-        |mut st: JwksState| -> Option<JwtKeyMaterial> {
-            st.keys = fresh.clone()
-            st.fetched_at_ms = now2
-            jwks_lookup_in_list(st.keys.clone(), kid.clone())
-        },
-    )
-    match resolved {
-        .Some(k) => Result.Ok(k),
-        .None => Result.Err("No matching JWK found"),
-    }
+    let fresh: Option<Vec<JwkEntry>> = try { Option.Some(jwks_fetch_http(cache.url)?) } catch { _ => Option.None }
+    let done_ms: u64 = std.num.max<u64>(monotonic_ms(), 1u64)
+    std.sync.Shared.with_mutex<JwksState, ()>(cache.state, |mut st: JwksState| {
+        st.fetching = false
+        st.attempt_ms = done_ms
+        if fresh is .Some(keys) {
+            if keys.len() > 0u64 {
+                st.keys = keys.clone()
+                st.fetched_at_ms = done_ms
+            }
+        }
+    })
 }
 
 pub fn jwt_verify_headers(
     v: CompiledJwtVerifier,
     req_headers: Vec<HeaderPair>,
-) -> JwtVerifyResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> JwtVerifyResult needs { std.sys.Clock } {
     let .Some(token) = jwt_extract_token(v, req_headers) else {
         return JwtVerifyResult.MissingToken
     }
@@ -563,7 +574,7 @@ pub fn jwt_verify_headers(
 pub fn jwt_verify_token(
     v: CompiledJwtVerifier,
     token: str,
-) -> JwtVerifyResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> JwtVerifyResult needs { std.sys.Clock } {
     let .Some(dot1) = find_byte_from(token.clone(), 46u8, 0u64) else {
         return JwtVerifyResult.InvalidToken { reason: "Malformed JWT (missing first dot)" }
     }
@@ -601,9 +612,11 @@ pub fn jwt_verify_token(
 
     let key: JwtKeyMaterial = match v.key_source {
         JwtKeySource.Static { key } => key.clone(),
-        JwtKeySource.Jwks { cache } => match jwks_resolve_key(cache, kid) {
-            Result.Ok(k) => k,
-            Result.Err(msg) => return JwtVerifyResult.JwksUnavailable { message: msg },
+        JwtKeySource.Jwks { cache } => match jwks_cached_key(cache, kid) {
+            KeyLookup.Found { key } => key,
+            KeyLookup.NeedKeys => return JwtVerifyResult.NeedKeys,
+            KeyLookup.Unknown => return JwtVerifyResult.InvalidToken { reason: "Unknown JWT kid" },
+            KeyLookup.Unavailable => return JwtVerifyResult.JwksUnavailable { message: "JWKS could not be fetched" },
         },
     }
 

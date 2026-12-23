@@ -1,0 +1,191 @@
+namespace oxide_gateway
+
+/// Names one exchange on one shard. A stale `gen` means it already ended, so messages for it are dropped.
+@derive(Copy)
+pub struct WaitRef { pub shard: u32, pub ex: u32, pub gen: u32 }
+
+/// Exchanges waiting for the first request on a key to finish. Keys are BLAKE3 digests, so a plain
+/// `Map` is not exposed to chosen collisions.
+pub struct Flights { pub map: Map<str, Vec<WaitRef>> }
+
+pub fn new_flights() -> Flights { Flights { map: Map.new<str, Vec<WaitRef>>() } }
+
+/// `true` makes the caller the leader; otherwise it is queued and gets mail when the leader ends.
+pub fn flight_claim(mut f: Flights, key: str, me: WaitRef) -> bool {
+    let cur: Option<Vec<WaitRef>> = try { Option.Some(f.map.get(key.clone())?) } catch { NotFound {} => Option.None }
+    match move cur {
+        .Some(list) => {
+            list.push(me)
+            f.map.insert(key.clone(), move list)
+            false
+        },
+        .None => {
+            f.map.insert(key.clone(), Vec.new<WaitRef>())
+            true
+        },
+    }
+}
+
+pub fn flight_finish(mut f: Flights, key: str) -> Vec<WaitRef> {
+    let cur: Vec<WaitRef> = try { f.map.get(key.clone())? } catch { NotFound {} => Vec.new<WaitRef>() }
+    let _ = f.map.remove(key)
+    move cur
+}
+
+pub enum MailKind {
+    /// The leader stored its result: look it up again.
+    Stored,
+    /// The leader's result is not shareable: proceed without waiting for anyone.
+    Alone,
+    /// The leader vanished: compete for the lead again.
+    Retry,
+    RedisDone { result: RedisLookupResult },
+    JwksDone,
+}
+
+pub struct Mail { pub to: WaitRef, pub kind: MailKind }
+
+/// Cross-shard mailboxes. Only coalesced and offloaded requests touch this lock.
+pub struct MailHub {
+    pub boxes: Vec<Vec<Mail>>,
+    pub wakers: Vec<Option<std.sys.Waker>>,
+}
+
+pub fn new_mail_hub() -> std.sync.Shared<std.sync.Mutex<MailHub>> {
+    std.sync.Shared.new_mutex<MailHub>(MailHub {
+        boxes: Vec.new<Vec<Mail>>(),
+        wakers: Vec.new_linear<Option<std.sys.Waker>>(),
+    })
+}
+
+pub fn release_mail_hub(move hub: std.sync.Shared<std.sync.Mutex<MailHub>>) {
+    std.sync.Shared.release_mutex_with<MailHub>(move hub, |move h: MailHub| {
+        let MailHub { wakers, .. } = move h
+        Vec.drain_with<Option<std.sys.Waker>>(move wakers, |move w: Option<std.sys.Waker>| {
+            if move w is .Some(x) { x.release() }
+        })
+    })
+}
+
+pub fn hub_join(hub: std.sync.Shared<std.sync.Mutex<MailHub>>, move waker: std.sys.Waker) -> u32 {
+    std.sync.Shared.with_mutex<MailHub, u32>(hub, |mut h: MailHub| -> u32 {
+        let i: u64 = 0u64
+        while i < h.wakers.len() {
+            if h.wakers[i] is .None {
+                let _ = std.mem.replace(mut h.boxes[i], Vec.new<Mail>())
+                if std.mem.replace(mut h.wakers[i], Option.Some(move waker)) is .Some(old) { old.release() }
+                return i.to_u32()
+            }
+            i += 1u64
+        }
+        h.boxes.push(Vec.new<Mail>())
+        h.wakers.push_linear(Option.Some(move waker))
+        i.to_u32()
+    })
+}
+
+pub fn hub_leave(hub: std.sync.Shared<std.sync.Mutex<MailHub>>, shard: u32) {
+    let w: Option<std.sys.Waker> = std.sync.Shared.with_mutex<MailHub, Option<std.sys.Waker>>(hub, |mut h: MailHub| -> Option<std.sys.Waker> {
+        std.mem.replace(mut h.wakers[shard.to_u64()], Option.None)
+    })
+    if move w is .Some(x) { x.release() }
+}
+
+pub fn hub_post(hub: std.sync.Shared<std.sync.Mutex<MailHub>>, move mail: Mail) {
+    let s: u64 = mail.to.shard.to_u64()
+    let w: Option<std.sys.Waker> = std.sync.Shared.with_mutex<MailHub, Option<std.sys.Waker>>(hub, |mut h: MailHub| -> Option<std.sys.Waker> {
+        if s >= h.boxes.len() { return Option.None }
+        h.boxes[s].push(move mail)
+        if h.wakers[s] is .Some(x) { Option.Some(x.share()) } else { Option.None }
+    })
+    if move w is .Some(x) { x.wake(); x.release() }
+}
+
+pub fn hub_take(hub: std.sync.Shared<std.sync.Mutex<MailHub>>, shard: u32) -> Vec<Mail> {
+    std.sync.Shared.with_mutex<MailHub, Vec<Mail>>(hub, |mut h: MailHub| -> Vec<Mail> {
+        std.mem.replace(mut h.boxes[shard.to_u64()], Vec.new<Mail>())
+    })
+}
+
+pub fn hub_wake_all(hub: std.sync.Shared<std.sync.Mutex<MailHub>>) {
+    let ws: Vec<std.sys.Waker> = std.sync.Shared.with_mutex<MailHub, Vec<std.sys.Waker>>(hub, |mut h: MailHub| -> Vec<std.sys.Waker> {
+        let out: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+        let i: u64 = 0u64
+        while i < h.wakers.len() {
+            if h.wakers[i] is .Some(x) { out.push_linear(x.share()) }
+            i += 1u64
+        }
+        move out
+    })
+    Vec.drain_with<std.sys.Waker>(move ws, |move w: std.sys.Waker| { w.wake(); w.release() })
+}
+
+// =========================================================================
+// Offloaded work: the only policy steps that block (Redis, JWKS) leave the event loop
+// =========================================================================
+
+pub enum JobKind {
+    RedisGet { headers: Vec<HeaderPair>, claims: Option<std.json.Value> },
+    RedisPut { headers: Vec<HeaderPair>, claims: Option<std.json.Value>, inject: Vec<HeaderPair>, ttl_secs: u64 },
+    JwksRefresh,
+}
+
+pub struct JobReq { pub policy: u64, pub reply: WaitRef, pub snap_slot: u64, pub kind: JobKind }
+
+pub linear struct Job { pub snap: std.sync.Shared<RuntimeSnapshot>, pub req: JobReq }
+
+pub fn release_job(move j: Job) {
+    let Job { snap, .. } = move j
+    release_shared_snapshot(move snap)
+}
+
+pub bundle OffloadSvc = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+pub fn run_offload_worker(
+    hub: std.sync.Shared<std.sync.Mutex<MailHub>>,
+    jobs: std.sync.Channel<Job>,
+) needs { OffloadSvc } {
+    let conns: Vec<RedisSlot> = Vec.new_linear<RedisSlot>()
+    loop {
+        let got: Option<Job> = match jobs.recv_timeout(250_000_000u64) {
+            .Ok(j) => Option.Some(move j),
+            .Err(std.sync.RecvTimeoutError.Timeout) => { if jobs.is_closed() { break }; Option.None },
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+        if move got is .Some(job) {
+            let Job { snap, req } = move job
+            let kind: Option<MailKind> = std.sync.Shared.with<RuntimeSnapshot, Option<MailKind>>(snap, |s: RuntimeSnapshot| -> Option<MailKind> {
+                std.sync.Shared.with<CompiledAuthPolicy, Option<MailKind>>(s.auth_policies[req.policy], |p: CompiledAuthPolicy| -> Option<MailKind> {
+                    match req.kind {
+                        JobKind.RedisGet { headers, claims } => {
+                            if p.redis is .Some(rs) {
+                                Option.Some(MailKind.RedisDone { result: std.sync.Shared.with<CompiledRedisAuth, RedisLookupResult>(rs, |r: CompiledRedisAuth| -> RedisLookupResult {
+                                    redis_lookup(mut conns, r, headers, claims)
+                                }) })
+                            } else {
+                                Option.Some(MailKind.RedisDone { result: RedisLookupResult.Miss })
+                            }
+                        },
+                        JobKind.RedisPut { headers, claims, inject, ttl_secs } => {
+                            if p.redis is .Some(rs) {
+                                std.sync.Shared.with<CompiledRedisAuth, ()>(rs, |r: CompiledRedisAuth| {
+                                    redis_write_back(mut conns, r, headers, claims, inject, ttl_secs)
+                                })
+                            }
+                            Option.None
+                        },
+                        JobKind.JwksRefresh => {
+                            if p.jwt is .Some(jv) {
+                                if jv.key_source is JwtKeySource.Jwks { cache } { jwks_refresh(cache) }
+                            }
+                            Option.Some(MailKind.JwksDone)
+                        },
+                    }
+                })
+            })
+            release_shared_snapshot(move snap)
+            if kind is .Some(k) { hub_post(hub, Mail { to: req.reply, kind: k }) }
+        }
+    }
+    Vec.drain_with<RedisSlot>(move conns, |move s: RedisSlot| { release_redis_slot(move s) })
+}

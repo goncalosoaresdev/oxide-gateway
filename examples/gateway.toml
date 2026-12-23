@@ -1,5 +1,5 @@
 # Production example configuration for Oxide Gateway.
-# Designed for OxidePHP microservices (HTTP/2 h2c multiplexing, in-memory
+# Designed for OxidePHP microservices (keep-alive HTTP/1.1 upstreams, in-memory
 # auth verification cache with singleflight coalescing, anti-spoofing header
 # stripping, and OxidePHP drain-aware active health checks).
 
@@ -13,7 +13,9 @@ header_read_timeout_secs = 10
 request_timeout_secs = 30
 drain_timeout_secs = 25
 request_id_header = "X-Request-Id"
-trust_forwarded_headers = true
+# Load balancers whose X-Forwarded-For is believed. Without this the client IP is
+# the TCP peer. Set OXIDE_TRUSTED_PROXIES on OxidePHP to the gateway address too.
+# trusted_proxies = ["10.0.0.0/8"]
 thread_per_core = true             # Multi-worker SO_REUSEPORT mode sized to container vCPUs
 propagate_deadline = true          # Inject X-Oxide-Deadline-Ms budget for OxidePHP query/PHP timeouts
 
@@ -29,11 +31,11 @@ propagate_deadline = true          # Inject X-Oxide-Deadline-Ms budget for Oxide
 # max_age_secs = 86400
 
 # ---------------------------------------------------------------------------
-# Upstreams (use protocol = "h2c" for OxidePHP services, "http1" otherwise)
+# Upstreams (use protocol = "http1" for OxidePHP services, "http1" otherwise)
 # ---------------------------------------------------------------------------
 [upstreams.auth_service]
 servers = ["http://auth-service:8000"]
-protocol = "h2c"
+protocol = "http1"
 connect_timeout_ms = 2000
 request_timeout_ms = 10000
 retries = 1
@@ -50,11 +52,8 @@ open_duration_secs = 15
 servers = ["http://catalog-service:8000"]
 # Sidecar / co-located Unix Domain Socket alternative (bypasses TCP/IP loopback):
 # servers = ["unix:///run/oxide/catalog.sock"]
-protocol = "h2c"
-h2c_connections = 2
-h2c_stream_window_kb = 1024
-h2c_conn_window_kb = 4096
-prewarm_h2c = true
+protocol = "http1"
+pool_max_idle_per_host = 256           # Keep-alive connections kept warm per CPU core
 # hedge_after_ms = 25                   # Speculatively hedge slow GETs across multi-node clusters
 # dns_refresh_secs = 15                 # Enable dynamic multi-A-record ECS/K8s service discovery
 # overload_in_flight_per_worker = 16.0  # Shed load with 503 Retry-After when PHP workers saturate
@@ -74,7 +73,7 @@ open_duration_secs = 15
 
 [upstreams.orders_service]
 servers = ["http://orders-service:8000"]
-protocol = "h2c"
+protocol = "http1"
 connect_timeout_ms = 2000
 request_timeout_ms = 30000
 retries = 1
@@ -89,7 +88,7 @@ open_duration_secs = 15
 
 [upstreams.billing_service]
 servers = ["http://billing-service:8000"]
-protocol = "h2c"
+protocol = "http1"
 connect_timeout_ms = 2000
 request_timeout_ms = 30000
 retries = 1

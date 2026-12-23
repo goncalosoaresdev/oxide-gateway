@@ -5,12 +5,6 @@ pub struct ConfigError {
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum UpstreamProtocol {
-    Http1,
-    H2c,
-}
-
-@derive(Copy, std.Eq, std.Show)
 pub enum JwtMode {
     Standalone,
     Prefilter,
@@ -40,9 +34,14 @@ pub struct ServerConfig {
     pub max_body_bytes: u64,
     pub header_read_timeout_secs: u64,
     pub request_timeout_secs: u64,
+    pub keepalive_timeout_secs: u64,
     pub drain_timeout_secs: u64,
+    /// How long `/healthz` answers 503 before the listener closes, so balancers stop routing here.
+    pub drain_grace_secs: u64,
     pub request_id_header: str,
     pub trust_forwarded_headers: bool,
+    /// IPv4 networks whose `X-Forwarded-*` headers are believed. Empty means every peer.
+    pub trusted_proxies: Vec<str>,
     pub expose_healthz: bool,
     pub expose_stats_on_main: bool,
     pub tls: Option<TlsConfig>,
@@ -69,19 +68,14 @@ pub struct CircuitBreakerConfig {
 pub struct UpstreamConfig {
     pub name: str,
     pub servers: Vec<str>,
-    pub protocol: UpstreamProtocol,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub pool_idle_timeout_secs: u64,
     pub pool_max_idle_per_host: u64,
-    pub h2c_connections: u64,
-    pub h2c_stream_window_kb: u32,
-    pub h2c_conn_window_kb: u32,
     pub dns_refresh_secs: u64,
     pub overload_in_flight_per_worker: Option<f64>,
     pub retries: u64,
     pub hedge_after_ms: Option<u64>,
-    pub prewarm_h2c: bool,
     pub health_check: Option<HealthCheckConfig>,
     pub circuit_breaker: CircuitBreakerConfig,
 }
@@ -443,9 +437,12 @@ priv fn parse_server_config(doc: toml.Value) -> ServerConfig fails { ConfigError
         max_body_bytes: tbl_get_u64(srv.clone(), "max_body_bytes", 10u64 * 1024u64 * 1024u64)?,
         header_read_timeout_secs: tbl_get_u64(srv.clone(), "header_read_timeout_secs", 10u64)?,
         request_timeout_secs: tbl_get_u64(srv.clone(), "request_timeout_secs", 30u64)?,
+        keepalive_timeout_secs: tbl_get_u64(srv.clone(), "keepalive_timeout_secs", 75u64)?,
         drain_timeout_secs: tbl_get_u64(srv.clone(), "drain_timeout_secs", 25u64)?,
+        drain_grace_secs: tbl_get_u64(srv.clone(), "drain_grace_secs", 3u64)?,
         request_id_header: tbl_get_str(srv.clone(), "request_id_header", "x-request-id")?,
-        trust_forwarded_headers: tbl_get_bool(srv.clone(), "trust_forwarded_headers", true)?,
+        trust_forwarded_headers: tbl_get_bool(srv.clone(), "trust_forwarded_headers", false)?,
+        trusted_proxies: tbl_get_str_array(srv.clone(), "trusted_proxies", Vec.new())?,
         expose_healthz: tbl_get_bool(srv.clone(), "expose_healthz", true)?,
         expose_stats_on_main: tbl_get_bool(srv.clone(), "expose_stats_on_main", false)?,
         tls,
@@ -468,11 +465,12 @@ priv fn parse_upstreams(doc: toml.Value) -> Vec<UpstreamConfig> fails { ConfigEr
         }
         let servers: Vec<str> = tbl_get_str_array(ut.clone(), "servers", Vec.new())?
         let proto_s: str = tbl_get_str(ut.clone(), "protocol", "http1")?
-        let protocol: UpstreamProtocol = if eq_ci(proto_s, "h2c") {
-            UpstreamProtocol.H2c
-        } else if eq_ci(proto_s, "http1") {
-            UpstreamProtocol.Http1
-        } else {
+        if eq_ci(proto_s, "h2c") {
+            fail ConfigError {
+                message: "Upstream '$name': protocol = \"h2c\" is not supported; OxidePHP speaks HTTP/1.1 (use \"http1\" or omit it)",
+            }
+        }
+        if !eq_ci(proto_s, "http1") {
             fail ConfigError { message: "Upstream '$name' has invalid protocol '$proto_s'" }
         }
         let health_check: Option<HealthCheckConfig> = match ut.get_table("health_check") {
@@ -513,19 +511,14 @@ priv fn parse_upstreams(doc: toml.Value) -> Vec<UpstreamConfig> fails { ConfigEr
         out.push(UpstreamConfig {
             name,
             servers,
-            protocol,
             connect_timeout_ms: tbl_get_u64(ut.clone(), "connect_timeout_ms", 2000u64)?,
             request_timeout_ms: tbl_get_u64(ut.clone(), "request_timeout_ms", 30_000u64)?,
-            pool_idle_timeout_secs: tbl_get_u64(ut.clone(), "pool_idle_timeout_secs", 60u64)?,
-            pool_max_idle_per_host: tbl_get_u64(ut.clone(), "pool_max_idle_per_host", 64u64)?,
-            h2c_connections: tbl_get_u64(ut.clone(), "h2c_connections", 2u64)?,
-            h2c_stream_window_kb: tbl_get_u64(ut.clone(), "h2c_stream_window_kb", 1024u64)?.to_u32(),
-            h2c_conn_window_kb: tbl_get_u64(ut.clone(), "h2c_conn_window_kb", 4096u64)?.to_u32(),
+            pool_idle_timeout_secs: tbl_get_u64(ut.clone(), "pool_idle_timeout_secs", 50u64)?,
+            pool_max_idle_per_host: tbl_get_u64(ut.clone(), "pool_max_idle_per_host", 256u64)?,
             dns_refresh_secs: tbl_get_u64(ut.clone(), "dns_refresh_secs", 0u64)?,
             overload_in_flight_per_worker: tbl_get_opt_f64(ut.clone(), "overload_in_flight_per_worker")?,
-            retries: tbl_get_u64(ut.clone(), "retries", 0u64)?,
-            hedge_after_ms: tbl_get_opt_u64(ut.clone(), "hedge_after_ms")?,
-            prewarm_h2c: tbl_get_bool(ut, "prewarm_h2c", true)?,
+            retries: tbl_get_u64(ut.clone(), "retries", 1u64)?,
+            hedge_after_ms: tbl_get_opt_u64(ut, "hedge_after_ms")?,
             health_check,
             circuit_breaker,
         })
@@ -841,6 +834,11 @@ pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
     if !is_valid_header_name(cfg.server.request_id_header.clone()) {
         fail ConfigError {
             message: "Invalid server.request_id_header '${cfg.server.request_id_header}'",
+        }
+    }
+    for net in cfg.server.trusted_proxies {
+        if parse_ipv4_net(net) is .None {
+            fail ConfigError { message: "Invalid server.trusted_proxies entry '$net' (expected IPv4 or IPv4/bits)" }
         }
     }
     if cfg.server.tls is .Some(tls) {
