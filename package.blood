@@ -1,0 +1,18 @@
+Package {
+    name: "oxide_gateway"
+    version: "0.1.0"
+    src: "src"
+    entry: "oxide_gateway.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

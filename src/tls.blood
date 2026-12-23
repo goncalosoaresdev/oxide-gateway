@@ -1,0 +1,50 @@
+namespace oxide_gateway
+
+/// Pre-loaded PEM bytes for building lock-free per-worker `tls.TlsServer` instances
+/// with ALPN `["h2", "http/1.1"]`.
+pub struct LoadedTlsPem {
+    pub cert_bytes: Vec<u8>,
+    pub key_bytes: Vec<u8>,
+}
+
+pub fn load_tls_pem(cfg: TlsConfig) -> LoadedTlsPem needs { std.sys.Fs } fails { ConfigError } {
+    let cert_bytes: Vec<u8> = try {
+        std.sys.Fs.read(cfg.cert_file.clone())?
+    } catch {
+        _ => fail ConfigError { message: "Failed to read TLS cert_file '${cfg.cert_file}'" },
+    }
+    let key_bytes: Vec<u8> = try {
+        std.sys.Fs.read(cfg.key_file.clone())?
+    } catch {
+        _ => fail ConfigError { message: "Failed to read TLS key_file '${cfg.key_file}'" },
+    }
+    // Validate PEM eagerly at startup so invalid cert/key fails fast
+    let test_srv: tls.TlsServer = build_tls_server_from_pem(cert_bytes.view_of(), key_bytes.view_of())?
+    test_srv.close()
+    LoadedTlsPem { cert_bytes, key_bytes }
+}
+
+pub fn build_tls_server_from_pem(cert_bytes: [u8], key_bytes: [u8]) -> tls.TlsServer fails { ConfigError } {
+    let ident: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(cert_bytes, key_bytes, move Vec.new())?
+    } catch {
+        _ => fail ConfigError { message: "Failed to parse TLS PEM certificate/key" },
+    }
+
+    let idents: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+    idents.push_linear(move ident)
+
+    let scfg: tls.ServerConfig = tls.ServerConfig {
+        identities: move idents,
+        fallback: Option.Some(0u64),
+        alpn: ["h2", "http/1.1"],
+        suites: Vec.new(),
+        groups: Vec.new(),
+    }
+
+    try {
+        tls.TlsServer.from_config(move scfg)?
+    } catch {
+        _ => fail ConfigError { message: "Failed to initialize TLS ServerConfig" },
+    }
+}

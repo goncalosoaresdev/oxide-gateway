@@ -8,7 +8,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ## Development Setup
 
-All builds, formatting checks, Clippy lints, and unit/integration tests run inside Docker so contributors do not need a local Rust toolchain.
+All builds, Blood type/effect/linearity checks, and unit/E2E integration tests run inside Docker so contributors do not need a local Blood toolchain.
 
 ### Prerequisites
 
@@ -18,40 +18,40 @@ All builds, formatting checks, Clippy lints, and unit/integration tests run insi
 ### Running Tests Locally
 
 ```bash
-# Run rustfmt, clippy (-D warnings), and all unit + integration tests
-docker build --target test --build-arg CARGO_LTO=thin --build-arg CARGO_CGU=16 .
+# Run blood check and all unit + E2E integration tests
+docker build --target test --build-arg BLOOD_LTO=thin .
 
 # Build the production container image and validate the example config
-docker build -t oxide-gateway:dev --build-arg CARGO_LTO=thin --build-arg CARGO_CGU=16 .
+docker build -t oxide-gateway:dev --build-arg BLOOD_LTO=thin .
 docker run --rm -e GATEWAY_SECRET=dev-secret oxide-gateway:dev --check-config
-```
-
-### Formatting Code Before Opening a PR
-
-```bash
-docker run --rm -v "$(pwd):/src" -w /src rust:1-bookworm sh -c \
-  'rustup component add rustfmt && cargo fmt'
 ```
 
 ## Making Changes
 
 1. Fork the repository and create a feature branch from `main` (e.g. `feat/my-feature` or `fix/my-bug`).
 2. Keep pull requests focused and small when possible.
-3. Add unit or integration tests covering your change:
-   - Unit tests belong alongside the module in `src/`.
-   - End-to-end proxy, auth caching, `h2c`, failover, and rate-limiting tests belong in `tests/integration.rs`.
-4. Ensure CI passes on your PR (`Format, Clippy, Tests & Container Build`).
+3. Add unit or end-to-end integration tests covering your change in `src/gateway_tests.blood`.
+4. Ensure CI passes on your PR (`Blood Check, Tests & Container Build`).
 
 ## Architecture Overview
 
-- `src/config.rs`: Declarative TOML config schema, `${VAR}` / `${VAR:-default}` interpolation, and fail-fast validation.
-- `src/router.rs`: Nginx-compatible route matcher (`exact` > longest segment-aware `prefix` + HTTP method filtering).
-- `src/upstream.rs`: Hyper HTTP/1.1 & HTTP/2 (`h2c`) upstream pools, active `/healthz` OxidePHP drain detection, Peak-EWMA + least-in-flight load balancing, and circuit breaker.
-- `src/auth.rs`: Reusable auth subrequest engine with BLAKE3-hashed Moka cache, singleflight coalescing, anti-spoofing header stripping, and optional HMAC-SHA256 signing.
-- `src/ratelimit.rs`: Bounded in-memory token-bucket rate limiter (per IP or verified header).
-- `src/proxy.rs`: Zero-copy streaming Hyper reverse proxy, hop-by-hop header sanitization, `X-Request-Id` propagation, and idempotent failover.
-- `src/server.rs`: Public & admin listeners, graceful `SIGTERM` drain, `SIGHUP` / HTTP live reload, `/_oxide/stats`, and Prometheus `/metrics`.
-- `src/main.rs`: CLI entrypoint (`oxide-gateway`), `--check-config`, tracing, and `mimalloc` allocator setup.
+- `src/cli.blood`: CLI flags and `OXIDE_GATEWAY_*` / `OXIDE_LOG_FORMAT` environment parser.
+- `src/config.blood`: Declarative TOML config schema (`pkg/toml`), `${VAR}` / `${VAR:-default}` interpolation, and fail-fast validation.
+- `src/router.blood`: O(1) exact + O(path-depth) segment Radix Trie router with `u16` method bitmask.
+- `src/upstream.blood`: Persistent HTTP/1.1 & striped HTTP/2 (`h2c`) upstream pools (TCP & `unix://` UDS), active `/healthz` OxidePHP drain detection, `/_oxide/stats` telemetry scraping, Peak-EWMA + saturation load balancing, dynamic DNS discovery, and circuit breaker.
+- `src/jwt.blood`: Pure-Blood local JWT/JWKS verifier (`HS256/384/512`, `RS256/384/512`, `ES256/384`, `EdDSA`).
+- `src/redis_cache.blood`: Native `pkg/redis` auth lookup, write-through, and Pub/Sub invalidation.
+- `src/auth.blood`: 3-tier auth engine (BLAKE3 `ShardedCache` + singleflight, JWT, Redis, upstream fallback), anti-spoofing header stripping, and HMAC-SHA256 signing.
+- `src/ratelimit.blood`: Lock-free sharded GCRA rate limiter (`pkg/ratelimit`).
+- `src/cache.blood`: Edge response cache (TinyLFU + singleflight + `ETag`/`304` + `zstd`/`gzip` + `SWR`/`SIE` + surrogate tag index).
+- `src/cors.blood`: Declarative edge CORS preflight and response header injection.
+- `src/metrics.blood`: 12-bucket OxidePHP-aligned Prometheus latency histograms.
+- `src/tls.blood`: Pure-Blood TLS 1.3 PEM loading and ALPN (`h2` + `http/1.1`) setup.
+- `src/proxy.blood`: Request pipeline, header sanitization, retries, speculative hedging with task cancellation, and buffering/compression.
+- `src/server.blood`: Public & admin listeners, HTTP/1.1 + `h2c` + TLS 1.3 connection handlers, `SO_REUSEPORT` workers, graceful `SIGTERM` drain, `SIGHUP` / HTTP live reload, `/_oxide/stats`, and `/metrics`.
+- `src/pgo.blood`: Self-contained `--pgo-train` workload for 2-pass LLVM PGO release builds.
+- `src/main.blood`: CLI entrypoint (`oxide-gateway`), `--check-config`, and cgroup CPU detection.
+- `src/gateway_tests.blood`: Unit and live end-to-end integration tests.
 
 ## Reporting Security Issues
 

@@ -1,0 +1,261 @@
+namespace oxide_gateway
+
+/// Self-contained synthetic workload exercising every hot path (HTTP/1.1 & HTTP/2 h2c proxy,
+/// Radix Trie routing, auth cache + BLAKE3, GCRA rate limiter, edge cache + zstd/gzip, and
+/// `/healthz`) to generate accurate LLVM PGO profiles during release builds.
+pub fn run_pgo_training() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
+    let up_fd: std.os.Fd = try {
+        bind_tcp_listener(http.LOOPBACK, 0u16, false, 128i32)?
+    } catch {
+        _ => return 1u8,
+    }
+    let up_port: u16 = try { std.sys.Net.local_port(up_fd)? } catch {
+        _ => { std.sys.Net.close_quiet(move up_fd); return 1u8 },
+    }
+
+    let pub_fd: std.os.Fd = try {
+        bind_tcp_listener(http.LOOPBACK, 0u16, false, 128i32)?
+    } catch {
+        _ => { std.sys.Net.close_quiet(move up_fd); return 1u8 },
+    }
+    let pub_port: u16 = try { std.sys.Net.local_port(pub_fd)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move up_fd)
+            std.sys.Net.close_quiet(move pub_fd)
+            return 1u8
+        },
+    }
+
+    let toml_cfg: str = "
+[server]
+service_name = \"oxide-gateway\"
+admin_listen = \"off\"
+
+[upstreams.oxide_app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[auth.internal_verify]
+upstream = \"oxide_app\"
+path = \"/api/internal/verify\"
+forward_headers = [\"Authorization\", \"X-Tenant-Id\"]
+cache_key_headers = [\"Authorization\", \"X-Tenant-Id\"]
+cache_ttl_secs = 60
+respect_cache_control = false
+[auth.internal_verify.copy_response_headers]
+x-user-id = \"X-User-Id\"
+x-tenant-id = \"X-Tenant-Id\"
+x-permissions = \"X-Permissions\"
+[auth.internal_verify.expose_response_headers]
+x-auth-cache = \"X-Auth-Cache\"
+[auth.internal_verify.static_inject_headers]
+X-Gateway-Secret = \"pgo-secret\"
+
+[[routes]]
+prefix = \"/api/v1/catalog\"
+upstream = \"oxide_app\"
+auth = \"internal_verify\"
+[routes.rate_limit]
+requests_per_sec = 100000.0
+burst = 100000
+key = \"header:X-Tenant-Id\"
+[routes.cache]
+ttl_secs = 30
+cache_authenticated = true
+vary_headers = [\"X-Tenant-Id\"]
+compress = true
+
+[[routes]]
+prefix = \"/api/v1/orders\"
+upstream = \"oxide_app\"
+auth = \"internal_verify\"
+[routes.rate_limit]
+requests_per_sec = 100000.0
+burst = 100000
+key = \"header:X-Tenant-Id\"
+"
+
+    let cfg: GatewayConfig = try {
+        parse_config_toml_with_env(toml_cfg, Map.new<str, str>())?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move up_fd)
+            std.sys.Net.close_quiet(move pub_fd)
+            return 1u8
+        },
+    }
+
+    let state: std.sync.Shared<GatewayState> = try {
+        new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move up_fd)
+            std.sys.Net.close_quiet(move pub_fd)
+            return 1u8
+        },
+    }
+    defer release_gateway_state(move state)
+
+    let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+    defer stop_flag.release()
+
+    let up_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    if up_ch.try_send(move up_fd) is .Err(e) {
+        match move e {
+            .Full { item } => std.sys.Net.close_quiet(move item),
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        }
+    }
+    let pub_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    if pub_ch.try_send(move pub_fd) is .Err(e) {
+        match move e {
+            .Full { item } => std.sys.Net.close_quiet(move item),
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        }
+    }
+
+    scope {
+        let up_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+            defer sf.release()
+            if up_ch.try_recv() is .Ok(lfd) {
+                run_pgo_mock_upstream(move lfd, sf)
+            }
+        }
+
+        let gw_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let s_ref: std.sync.Shared<GatewayState> = state.share()
+            defer release_gateway_state(move s_ref)
+            let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+            defer sf.release()
+            if pub_ch.try_recv() is .Ok(pfd) {
+                let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                list.push_linear(move pfd)
+                let _ = try { serve_gateway_with_listeners(s_ref, move list, Option.None, sf, false)?; () } catch { _ => () }
+            }
+        }
+
+        std.time.sleep(std.time.millis(50i64))
+
+        let gw_node: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(new_upstream_node("http://127.0.0.1:$pub_port", "127.0.0.1:$pub_port", "127.0.0.1", pub_port, Option.None, 1u64))
+        defer release_shared_node(move gw_node)
+        let i: u64 = 0u64
+        while i < 400u64 {
+            let m: u64 = i % 5u64
+            let ureq: UpstreamRequest = if m == 0u64 {
+                UpstreamRequest { method: "GET", path_and_query: "/healthz", headers: Vec.new(), body: Vec.new() }
+            } else if m == 1u64 {
+                let h: Vec<HeaderPair> = [
+                    HeaderPair { name: HDR_AUTHORIZATION, value: "Bearer tok-1" },
+                    HeaderPair { name: "x-tenant-id", value: "t-1" },
+                    HeaderPair { name: HDR_ACCEPT_ENCODING, value: "zstd, gzip" },
+                ]
+                UpstreamRequest { method: "GET", path_and_query: "/api/v1/catalog/list", headers: h, body: Vec.new() }
+            } else if m == 2u64 {
+                let h: Vec<HeaderPair> = [
+                    HeaderPair { name: HDR_AUTHORIZATION, value: "Bearer tok-1" },
+                    HeaderPair { name: "x-tenant-id", value: "t-1" },
+                    HeaderPair { name: HDR_ACCEPT_ENCODING, value: "gzip" },
+                ]
+                UpstreamRequest { method: "GET", path_and_query: "/api/v1/catalog/list", headers: h, body: Vec.new() }
+            } else if m == 3u64 {
+                let h: Vec<HeaderPair> = [
+                    HeaderPair { name: HDR_AUTHORIZATION, value: "Bearer tok-2" },
+                    HeaderPair { name: "x-tenant-id", value: "t-2" },
+                    HeaderPair { name: HDR_CONTENT_TYPE, value: "application/json" },
+                ]
+                UpstreamRequest { method: "POST", path_and_query: "/api/v1/orders/$i", headers: h, body: std.bytes.of_str("{\"sku\":\"oxide-1\",\"qty\":3}") }
+            } else {
+                let h: Vec<HeaderPair> = [
+                    HeaderPair { name: HDR_AUTHORIZATION, value: "Bearer tok-2" },
+                    HeaderPair { name: "x-tenant-id", value: "t-2" },
+                ]
+                UpstreamRequest { method: "GET", path_and_query: "/api/v1/orders/$i", headers: h, body: Vec.new() }
+            }
+            let _ = std.sync.Shared.with<UpstreamNode, ()>(gw_node, |nd: UpstreamNode| {
+                let _ = try { let _ = send_h1_request(nd, 1000u64, 8u64, ureq, 2000u64)?; () } catch { _ => () }
+            })
+            i += 1u64
+        }
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag, |a: std.sync.Atomic<bool>| {
+            a.store(true, std.sync.Ordering.Release)
+        })
+        let _ = std.tasks.Task.join_ok(move gw_task)
+        let _ = std.tasks.Task.join_ok(move up_task)
+    }
+
+    up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+    pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+    0u8
+}
+
+priv fn run_pgo_mock_upstream(
+    move lfd: std.os.Fd,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_lfd: i32 = std.os.into_raw(move lfd)
+    defer {
+        let f: std.os.Fd = std.os.from_raw(raw_lfd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+
+    let sample_body: str = "{\"status\":\"ok\",\"items\":[\"oxide-pgo-item-0\",\"oxide-pgo-item-1\",\"oxide-pgo-item-2\",\"oxide-pgo-item-3\",\"oxide-pgo-item-4\",\"oxide-pgo-item-5\",\"oxide-pgo-item-6\",\"oxide-pgo-item-7\",\"oxide-pgo-item-8\",\"oxide-pgo-item-9\",\"oxide-pgo-item-10\",\"oxide-pgo-item-11\",\"oxide-pgo-item-12\"]}"
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    loop {
+        let stop: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_flag, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if stop { break }
+        let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
+        if n == 0u64 { continue }
+        let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { _ => Option.None }
+        let _ = std.os.into_raw(move lf)
+        if move acc is .Some(cfd) {
+            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+            let raw_c: i32 = std.os.into_raw(move cfd)
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let lim: http.ConnLimits = http.ConnLimits { max_head: 8192u64, max_headers: 64u64, max_body: 1048576u64 }
+            loop {
+                let stop2: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_flag, |a: std.sync.Atomic<bool>| -> bool {
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if stop2 { break }
+                if rx.len() > 0u64 {
+                    let sc: u64 = 0u64
+                    if http.next_request_with_limits(rx.view_of(), mut sc, lim) is http.Parsed.Whole { req: wr } {
+                        let tgt: str = http.target(rx.view_of(), wr.head)
+                        let wl: u64 = wr.wire_len()
+                        if wl >= rx.len() { rx.clear() } else {
+                            let rem: Vec<u8> = rx.view_of()[wl..rx.len()].to_vec()
+                            rx.clear(); rx.push_bytes(rem.view_of())
+                        }
+                        tx.clear()
+                        if tgt.starts_with("/api/internal/verify") {
+                            tx.push_str("HTTP/1.1 200 OK\r\nx-user-id: 42\r\nx-tenant-id: tenant-1\r\nx-permissions: catalog.read,orders.write\r\nx-auth-cache: HIT\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n")
+                        } else {
+                            tx.push_str("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: public, max-age=30\r\ncontent-length: ${sample_body.len()}\r\nconnection: keep-alive\r\n\r\n$sample_body")
+                        }
+                        let cf2: std.os.Fd = std.os.from_raw(raw_c)
+                        let _ = try { let _ = std.sys.Net.send_from(cf2, tx, 0u64)?; () } catch { _ => () }
+                        let _ = std.os.into_raw(move cf2)
+                        continue
+                    }
+                }
+                let cf: std.os.Fd = std.os.from_raw(raw_c)
+                let nr: i64 = try { std.sys.Net.recv_upto(cf, mut rx, 4096u64)?.to_i64() } catch { _ => -2i64 }
+                let _ = std.os.into_raw(move cf)
+                if nr == 0i64 || nr == -1i64 { break }
+                if nr == -2i64 { std.time.sleep(std.time.millis(1i64)) }
+            }
+            let close_f: std.os.Fd = std.os.from_raw(raw_c)
+            std.sys.Net.close_quiet(move close_f)
+        }
+    }
+}

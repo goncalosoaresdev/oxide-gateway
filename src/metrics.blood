@@ -1,0 +1,168 @@
+namespace oxide_gateway
+
+/// Matches OxidePHP's `oxide_request_duration_seconds` buckets identically so Grafana
+/// can compare gateway edge latency and PHP worker latency side-by-side.
+pub const LATENCY_BUCKET_LABELS: [str; 12] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+]
+
+pub const LATENCY_BUCKET_BOUNDS_NANOS: [u64; 12] = [
+    1_000_000u64,
+    5_000_000u64,
+    10_000_000u64,
+    25_000_000u64,
+    50_000_000u64,
+    100_000_000u64,
+    250_000_000u64,
+    500_000_000u64,
+    1_000_000_000u64,
+    2_500_000_000u64,
+    5_000_000_000u64,
+    10_000_000_000u64,
+]
+
+pub const STATUS_CLASS_LABELS: [str; 4] = ["2xx", "3xx", "4xx", "5xx"]
+
+/// Lock-free fixed-bucket Prometheus latency histogram (zero allocations on observe).
+pub struct RequestLatencyHistogram {
+    pub b0: std.sync.Atomic<u64>,
+    pub b1: std.sync.Atomic<u64>,
+    pub b2: std.sync.Atomic<u64>,
+    pub b3: std.sync.Atomic<u64>,
+    pub b4: std.sync.Atomic<u64>,
+    pub b5: std.sync.Atomic<u64>,
+    pub b6: std.sync.Atomic<u64>,
+    pub b7: std.sync.Atomic<u64>,
+    pub b8: std.sync.Atomic<u64>,
+    pub b9: std.sync.Atomic<u64>,
+    pub b10: std.sync.Atomic<u64>,
+    pub b11: std.sync.Atomic<u64>,
+    pub count: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub sum_nanos: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+pub fn new_request_latency_histogram() -> RequestLatencyHistogram {
+    RequestLatencyHistogram {
+        b0: std.sync.Atomic.new<u64>(0u64),
+        b1: std.sync.Atomic.new<u64>(0u64),
+        b2: std.sync.Atomic.new<u64>(0u64),
+        b3: std.sync.Atomic.new<u64>(0u64),
+        b4: std.sync.Atomic.new<u64>(0u64),
+        b5: std.sync.Atomic.new<u64>(0u64),
+        b6: std.sync.Atomic.new<u64>(0u64),
+        b7: std.sync.Atomic.new<u64>(0u64),
+        b8: std.sync.Atomic.new<u64>(0u64),
+        b9: std.sync.Atomic.new<u64>(0u64),
+        b10: std.sync.Atomic.new<u64>(0u64),
+        b11: std.sync.Atomic.new<u64>(0u64),
+        count: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        sum_nanos: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+    }
+}
+
+@inline
+pub fn histogram_observe_nanos(h: RequestLatencyHistogram, nanos: u64) {
+    let _ = h.count.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let _ = h.sum_nanos.value.fetch_add(nanos, std.sync.Ordering.Relaxed)
+    if nanos <= 1_000_000u64 { let _ = h.b0.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 5_000_000u64 { let _ = h.b1.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 10_000_000u64 { let _ = h.b2.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 25_000_000u64 { let _ = h.b3.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 50_000_000u64 { let _ = h.b4.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 100_000_000u64 { let _ = h.b5.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 250_000_000u64 { let _ = h.b6.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 500_000_000u64 { let _ = h.b7.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 1_000_000_000u64 { let _ = h.b8.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 2_500_000_000u64 { let _ = h.b9.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 5_000_000_000u64 { let _ = h.b10.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if nanos <= 10_000_000_000u64 { let _ = h.b11.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+}
+
+pub struct HistogramSnapshot {
+    pub cumulative: [u64; 12],
+    pub total: u64,
+    pub sum_us: u64,
+}
+
+pub fn histogram_snapshot(h: RequestLatencyHistogram) -> HistogramSnapshot {
+    let raw: [u64; 12] = [
+        h.b0.load(std.sync.Ordering.Relaxed),
+        h.b1.load(std.sync.Ordering.Relaxed),
+        h.b2.load(std.sync.Ordering.Relaxed),
+        h.b3.load(std.sync.Ordering.Relaxed),
+        h.b4.load(std.sync.Ordering.Relaxed),
+        h.b5.load(std.sync.Ordering.Relaxed),
+        h.b6.load(std.sync.Ordering.Relaxed),
+        h.b7.load(std.sync.Ordering.Relaxed),
+        h.b8.load(std.sync.Ordering.Relaxed),
+        h.b9.load(std.sync.Ordering.Relaxed),
+        h.b10.load(std.sync.Ordering.Relaxed),
+        h.b11.load(std.sync.Ordering.Relaxed),
+    ]
+    let cumulative: [u64; 12] = [0u64; 12]
+    let running: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 12u64 {
+        running = running + raw[i]
+        cumulative[i] = running
+        i += 1u64
+    }
+    let cnt: u64 = h.count.value.load(std.sync.Ordering.Relaxed)
+    let total: u64 = if cnt > running { cnt } else { running }
+    let sum_us: u64 = h.sum_nanos.value.load(std.sync.Ordering.Relaxed) / 1000u64
+    HistogramSnapshot { cumulative, total, sum_us }
+}
+
+/// Per-route latency histograms partitioned by HTTP status class (`2xx`, `3xx`, `4xx`, `5xx`).
+pub struct RouteLatencyMetrics {
+    pub c2xx: RequestLatencyHistogram,
+    pub c3xx: RequestLatencyHistogram,
+    pub c4xx: RequestLatencyHistogram,
+    pub c5xx: RequestLatencyHistogram,
+}
+
+pub fn new_route_latency_metrics() -> RouteLatencyMetrics {
+    RouteLatencyMetrics {
+        c2xx: new_request_latency_histogram(),
+        c3xx: new_request_latency_histogram(),
+        c4xx: new_request_latency_histogram(),
+        c5xx: new_request_latency_histogram(),
+    }
+}
+
+@inline
+pub fn route_latency_observe(m: RouteLatencyMetrics, status: u16, nanos: u64) {
+    if status >= 200u16 && status < 300u16 {
+        histogram_observe_nanos(m.c2xx, nanos)
+    } else if status >= 300u16 && status < 400u16 {
+        histogram_observe_nanos(m.c3xx, nanos)
+    } else if status >= 400u16 && status < 500u16 {
+        histogram_observe_nanos(m.c4xx, nanos)
+    } else {
+        histogram_observe_nanos(m.c5xx, nanos)
+    }
+}
+
+priv fn write_class_prometheus(mut out: std.bytes.Bytes, h: RequestLatencyHistogram, route_name: str, status_class: str) {
+    let cnt: u64 = h.count.value.load(std.sync.Ordering.Relaxed)
+    if cnt == 0u64 { return }
+    let snap: HistogramSnapshot = histogram_snapshot(h)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let lbl: str = LATENCY_BUCKET_LABELS[i]
+        let v: u64 = snap.cumulative[i]
+        out.push_str("oxide_gateway_request_duration_seconds_bucket{route=\"$route_name\",status_class=\"$status_class\",le=\"$lbl\"} $v\n")
+        i += 1u64
+    }
+    let sum_s: str = format_fixed_6(snap.sum_us)
+    out.push_str("oxide_gateway_request_duration_seconds_bucket{route=\"$route_name\",status_class=\"$status_class\",le=\"+Inf\"} ${snap.total}\n")
+    out.push_str("oxide_gateway_request_duration_seconds_sum{route=\"$route_name\",status_class=\"$status_class\"} $sum_s\n")
+    out.push_str("oxide_gateway_request_duration_seconds_count{route=\"$route_name\",status_class=\"$status_class\"} ${snap.total}\n")
+}
+
+pub fn route_latency_write_prometheus(m: RouteLatencyMetrics, mut out: std.bytes.Bytes, route_name: str) {
+    write_class_prometheus(mut out, m.c2xx, route_name, "2xx")
+    write_class_prometheus(mut out, m.c3xx, route_name, "3xx")
+    write_class_prometheus(mut out, m.c4xx, route_name, "4xx")
+    write_class_prometheus(mut out, m.c5xx, route_name, "5xx")
+}

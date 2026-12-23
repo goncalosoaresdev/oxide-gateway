@@ -1,0 +1,1922 @@
+namespace oxide_gateway
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+test "config env expansion supports required vars, defaults, and rejects missing" {
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("GW_SECRET", "s3cr3t")
+    env.insert("EMPTY_VAR", "")
+
+    assert expand_env_str_with_map("key=$${GW_SECRET}", env)? == "key=s3cr3t"
+    assert expand_env_str_with_map("$${MISSING_VAR:-fallback}", env)? == "fallback"
+    assert expand_env_str_with_map("$${EMPTY_VAR:-default-val}", env)? == "default-val"
+    assert expand_env_str_with_map("$${GW_SECRET:-ignored}", env)? == "s3cr3t"
+
+    let missing_err: bool = try {
+        let _ = expand_env_str_with_map("$${REQUIRED_MISSING}", env)?
+        false
+    } catch {
+        ConfigError { .. } => true,
+    }
+    assert missing_err
+}
+
+test "config parses examples/gateway.toml and validates every section" {
+    provide { std.sys.Host } {
+        let env: Map<str, str> = Map.new<str, str>()
+        env.insert("GATEWAY_SECRET", "test-secret")
+        let cfg: GatewayConfig = load_config_file_with_env("examples/gateway.toml", env)?
+        assert cfg.server.service_name == "oxide-gateway"
+        assert cfg.upstreams.len() == 4u64
+        assert cfg.auth.len() == 1u64
+        assert cfg.routes.len() == 9u64
+        assert cfg.cors is .None
+    }
+}
+
+test "router exact, longest-prefix, segment-boundary, trailing-slash, and method filtering" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let cfg: GatewayConfig = parse_config_toml_with_env("
+[upstreams.a]
+servers = [\"http://127.0.0.1:9001\"]
+[upstreams.b]
+servers = [\"http://127.0.0.1:9002\"]
+[upstreams.c]
+servers = [\"http://127.0.0.1:9003\"]
+
+[[routes]]
+prefix = \"/\"
+upstream = \"a\"
+
+[[routes]]
+prefix = \"/api/v1\"
+upstream = \"b\"
+
+[[routes]]
+prefix = \"/api/v1/orders\"
+methods = [\"GET\", \"POST\"]
+upstream = \"c\"
+
+[[routes]]
+exact = \"/api/v1/orders/special\"
+methods = [\"GET\"]
+upstream = \"a\"
+", env)?
+
+    let up_names: Vec<str> = ["a", "b", "c"]
+    let up_hedges: Vec<Option<u64>> = [Option.None, Option.None, Option.None]
+    let auth_names: Vec<str> = Vec.new()
+    let router: Router = compile_router(cfg.routes, up_names, up_hedges, auth_names, Option.None)?
+
+    // Exact match wins over prefix
+    let m1: Option<u64> = router_match(router, "GET", "/api/v1/orders/special")
+    assert m1 == Option.Some(3u64)
+
+    // Method mismatch on exact falls through to matching prefix
+    let m2: Option<u64> = router_match(router, "POST", "/api/v1/orders/special")
+    assert m2 == Option.Some(2u64)
+
+    // Method mismatch on /api/v1/orders (DELETE) falls through to /api/v1
+    let m3: Option<u64> = router_match(router, "DELETE", "/api/v1/orders/123")
+    assert m3 == Option.Some(1u64)
+
+    // Segment boundary: /api/v10 must NOT match /api/v1; falls through to /
+    let m4: Option<u64> = router_match(router, "GET", "/api/v10/items")
+    assert m4 == Option.Some(0u64)
+
+    // Trailing slash normalization
+    let m5: Option<u64> = router_match(router, "GET", "/api/v1/orders/")
+    assert m5 == Option.Some(2u64)
+}
+
+test "cors preflight 204 and response headers apply cleanly" {
+    let cors_cfg: CorsConfig = CorsConfig {
+        allow_origins: ["https://app.example.com"],
+        allow_methods: ["GET", "POST", "OPTIONS"],
+        allow_headers: ["Authorization", "Content-Type"],
+        expose_headers: ["X-Request-Id"],
+        allow_credentials: true,
+        max_age_secs: 600u64,
+    }
+    let compiled: CompiledCors = compile_cors(cors_cfg)?
+
+    let req_hdrs: Vec<HeaderPair> = [
+        HeaderPair { name: "origin", value: "https://app.example.com" },
+        HeaderPair { name: "access-control-request-method", value: "POST" },
+    ]
+    let pre: Option<CorsPreflightResponse> = cors_try_handle_preflight(compiled, "OPTIONS", req_hdrs.clone(), "x-request-id", "req-1")
+    assert pre is .Some(_)
+    if pre is .Some(resp) {
+        assert resp.status == 204u16
+        assert headers_get(resp.headers, "access-control-allow-origin") == Option.Some("https://app.example.com")
+        assert headers_get(resp.headers, "access-control-allow-credentials") == Option.Some("true")
+        assert headers_get(resp.headers, "access-control-max-age") == Option.Some("600")
+    }
+
+    // Disallowed origin does not get ACAO
+    let resp_hdrs: Vec<HeaderPair> = Vec.new()
+    cors_apply_response_headers(compiled, Option.Some("https://evil.example.com"), mut resp_hdrs)
+    assert headers_get(resp_hdrs, "access-control-allow-origin") is .None
+
+    // Allowed origin gets ACAO + Vary + Expose-Headers
+    cors_apply_response_headers(compiled, Option.Some("https://app.example.com"), mut resp_hdrs)
+    assert headers_get(resp_hdrs, "access-control-allow-origin") == Option.Some("https://app.example.com")
+    assert headers_get(resp_hdrs, "access-control-expose-headers") == Option.Some("X-Request-Id")
+}
+
+test "rate limiter enforces GCRA burst and rejects excess" {
+    provide { std.sys.Host } {
+        let rl: RouteRateLimiter = new_route_rate_limiter(RateLimitConfig {
+            requests_per_sec: 1.0,
+            burst: 3u32,
+            key: "header:X-Tenant-Id",
+            max_keys: 1000u64,
+        })?
+        defer release_route_rate_limiter(move rl)
+        let h1: Vec<HeaderPair> = [HeaderPair { name: "x-tenant-id", value: "t1" }]
+        let h2: Vec<HeaderPair> = [HeaderPair { name: "x-tenant-id", value: "t2" }]
+        let now_ns: u64 = monotonic_ns()
+
+        assert rate_limiter_check(rl, "10.0.0.1", h1.clone(), Vec.new(), Vec.new(), now_ns).allowed
+        assert rate_limiter_check(rl, "10.0.0.1", h1.clone(), Vec.new(), Vec.new(), now_ns).allowed
+        assert rate_limiter_check(rl, "10.0.0.1", h1.clone(), Vec.new(), Vec.new(), now_ns).allowed
+        assert !rate_limiter_check(rl, "10.0.0.1", h1.clone(), Vec.new(), Vec.new(), now_ns).allowed
+
+        // Separate tenant key has its own independent quota
+        assert rate_limiter_check(rl, "10.0.0.1", h2, Vec.new(), Vec.new(), now_ns).allowed
+    }
+}
+
+test "metrics writes OxidePHP-aligned 12-bucket cumulative Prometheus histograms" {
+    let m: RouteLatencyMetrics = new_route_latency_metrics()
+    route_latency_observe(m, 200u16, 2_000_000u64)   // 2ms -> <= 0.005
+    route_latency_observe(m, 201u16, 40_000_000u64)  // 40ms -> <= 0.05
+    route_latency_observe(m, 502u16, 200_000_000u64) // 200ms -> <= 0.25
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    route_latency_write_prometheus(m, mut out, "/api/v1")
+    let text: str = std.text.from_utf8_lossy(out.view_of())
+
+    assert contains_str(text, "oxide_gateway_request_duration_seconds_bucket{route=\"/api/v1\",status_class=\"2xx\",le=\"0.005\"} 1")
+    assert contains_str(text, "oxide_gateway_request_duration_seconds_bucket{route=\"/api/v1\",status_class=\"2xx\",le=\"0.05\"} 2")
+    assert contains_str(text, "oxide_gateway_request_duration_seconds_bucket{route=\"/api/v1\",status_class=\"2xx\",le=\"+Inf\"} 2")
+    assert contains_str(text, "oxide_gateway_request_duration_seconds_count{route=\"/api/v1\",status_class=\"2xx\"} 2")
+    assert contains_str(text, "oxide_gateway_request_duration_seconds_count{route=\"/api/v1\",status_class=\"5xx\"} 1")
+}
+
+test "jwt verifies HS256/HS384/HS512, extracts nested claims, and rejects bad sig/exp/aud" {
+    provide { std.sys.Host } {
+        let secret: str = "super-secret-jwt-key-12345"
+        let jcfg: JwtAuthConfig = JwtAuthConfig {
+            mode: JwtMode.Standalone,
+            algorithm: "HS256",
+            secret: Option.Some(secret.clone()),
+            public_key_pem: Option.None,
+            public_key_file: Option.None,
+            jwks_url: Option.None,
+            jwks_refresh_secs: 300u64,
+            header: "Authorization",
+            scheme: "Bearer",
+            issuers: ["oxide-auth"],
+            audiences: ["oxide-api"],
+            leeway_secs: 5u64,
+            cache_header_value: "JWT-LOCAL",
+            claim_headers: [
+                ("sub", "X-User-Id"),
+                ("tenant.id", "X-Tenant-Id"),
+                ("roles", "X-Roles"),
+            ],
+        }
+        let jv: CompiledJwtVerifier = compile_jwt_verifier(jcfg)?
+        defer {
+            let CompiledJwtVerifier { key_source, .. } = move jv
+            if move key_source is JwtKeySource.Jwks { cache: jc } {
+                let JwksCache { state: jst, .. } = move jc
+                std.sync.Shared.release_mutex<JwksState>(move jst)
+            }
+        }
+        let now: u64 = unix_now_secs()
+        let exp: u64 = now + 300u64
+        let payload: str = "{\"sub\":\"u-77\",\"iss\":\"oxide-auth\",\"aud\":\"oxide-api\",\"exp\":$exp,\"tenant\":{\"id\":\"t-9\"},\"roles\":[\"admin\",\"editor\"]}"
+        let tok: str = jwt_sign_hs256(payload, secret.clone())
+
+        let hdrs: Vec<HeaderPair> = [HeaderPair { name: "authorization", value: "Bearer $tok" }]
+        let res: JwtVerifyResult = jwt_verify_headers(jv, hdrs)
+        assert res is JwtVerifyResult.Ok { .. }
+        if res is JwtVerifyResult.Ok { verified } {
+            assert headers_get(verified.headers, "x-user-id") == Option.Some("u-77")
+            assert headers_get(verified.headers, "x-tenant-id") == Option.Some("t-9")
+            assert headers_get(verified.headers, "x-roles") == Option.Some("admin,editor")
+            assert (verified.remaining_ttl_secs ?? 0u64) > 200u64
+        }
+
+        // Wrong signature must fail
+        let bad_tok: str = jwt_sign_hs256(payload, "wrong-secret")
+        let bad_hdrs: Vec<HeaderPair> = [HeaderPair { name: "authorization", value: "Bearer $bad_tok" }]
+        assert jwt_verify_headers(jv, bad_hdrs) is JwtVerifyResult.InvalidToken { .. }
+
+        // Expired token must fail
+        let old_exp: u64 = if now > 60u64 { now - 60u64 } else { 1u64 }
+        let exp_payload: str = "{\"sub\":\"u-77\",\"iss\":\"oxide-auth\",\"aud\":\"oxide-api\",\"exp\":$old_exp}"
+        let exp_tok: str = jwt_sign_hs256(exp_payload, secret.clone())
+        let exp_hdrs: Vec<HeaderPair> = [HeaderPair { name: "authorization", value: "Bearer $exp_tok" }]
+        assert jwt_verify_headers(jv, exp_hdrs) is JwtVerifyResult.InvalidToken { .. }
+
+        // Wrong audience must fail
+        let aud_payload: str = "{\"sub\":\"u-77\",\"iss\":\"oxide-auth\",\"aud\":\"other-api\",\"exp\":$exp}"
+        let aud_tok: str = jwt_sign_hs256(aud_payload, secret)
+        let aud_hdrs: Vec<HeaderPair> = [HeaderPair { name: "authorization", value: "Bearer $aud_tok" }]
+        assert jwt_verify_headers(jv, aud_hdrs) is JwtVerifyResult.InvalidToken { .. }
+    }
+}
+
+test "redis key template renders sha256, blake3, header, and jwt claims" {
+    let rcfg: RedisAuthConfig = RedisAuthConfig {
+        url: "redis://127.0.0.1:6379",
+        key_template: "sess:{header:x-tenant}:{jwt:sub}:{token_sha256}",
+        timeout_ms: 200u64,
+        json_headers: [("user_id", "X-User-Id")],
+        cache_header_value: "REDIS-HIT",
+        write_through: false,
+        write_ttl_secs: 60u64,
+        invalidation_channel: Option.None,
+        token_header: "Authorization",
+    }
+    let compiled: CompiledRedisAuth = compile_redis_auth(rcfg)?
+    let hdrs: Vec<HeaderPair> = [
+        HeaderPair { name: "authorization", value: "Bearer my-token" },
+        HeaderPair { name: "x-tenant", value: "acme" },
+    ]
+    let jclaims: std.json.Value = std.json.decode_bytes<std.json.Value>(std.bytes.of_str("{\"sub\":\"42\"}").view_of())?
+    let key: Option<str> = redis_render_key(compiled, hdrs, Option.Some(jclaims))
+    assert key is .Some(_)
+    if key is .Some(k) {
+        assert k.starts_with("sess:acme:42:")
+        assert k.len() == 13u64 + 64u64
+    }
+}
+
+test "node_apply_inband_load_header extracts in_flight, active_workers, and draining" {
+    provide { std.sys.Host } {
+        let nd: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(
+            new_upstream_node("http://127.0.0.1:9999", "127.0.0.1:9999", "127.0.0.1", 9999u16, Option.None, 1u64),
+        )
+        defer release_shared_node(move nd)
+        std.sync.Shared.with<UpstreamNode, ()>(nd, |n: UpstreamNode| {
+            node_apply_inband_load_header(n, "in_flight=5, workers=8, draining=0")
+            let st1: NodeStats = node_stats(n, 0u64)
+            assert st1.has_oxide
+            assert st1.oxide_in_flight == 5u64
+            assert st1.oxide_active_workers == 8u64
+            assert !st1.draining
+
+            node_apply_inband_load_header(n, "in_flight=12, active_workers=4, draining=1")
+            let st2: NodeStats = node_stats(n, 0u64)
+            assert st2.oxide_in_flight == 12u64
+            assert st2.oxide_active_workers == 4u64
+            assert st2.draining
+        })
+    }
+}
+
+test "edge cache computes weak ETag, Cache-Control directives, and zstd/gzip variants" {
+    let body: Vec<u8> = std.bytes.of_str("{\"catalog\":[\"item-01\",\"item-02\",\"item-03\",\"item-04\",\"item-05\",\"item-06\",\"item-07\",\"item-08\",\"item-09\",\"item-10\",\"item-11\",\"item-12\",\"item-13\",\"item-14\",\"item-15\",\"item-16\",\"item-17\",\"item-18\",\"item-19\",\"item-20\",\"item-21\",\"item-22\",\"item-23\",\"item-24\",\"item-25\",\"item-26\",\"item-27\",\"item-28\",\"item-29\",\"item-30\"]}")
+    let entry: CachedResponse = make_cached_response(
+        200u16,
+        [HeaderPair { name: "content-type", value: "application/json" }],
+        body.clone(),
+        CacheTtlPolicy { fresh_ttl_ns: 30_000_000_000u64, swr_ttl_ns: 0u64, sie_ttl_ns: 0u64 },
+        true,
+        0u64,
+    )
+    let etag_s: str = entry.etag ?? ""
+    assert etag_s.starts_with("W/\"")
+    assert etag_matches("W/\"other\", $etag_s", etag_s.clone())
+    assert etag_matches("*", etag_s)
+
+    let ec: RouteEdgeCache = new_route_edge_cache(0u64, RouteCacheConfig {
+        ttl_secs: 30u64,
+        max_entries: 100u64,
+        max_body_bytes: 1048576u64,
+        cache_authenticated: false,
+        vary_headers: Vec.new(),
+        compress: true,
+        stale_while_revalidate_secs: 0u64,
+        stale_if_error_secs: 0u64,
+    })?
+    defer {
+        let RouteEdgeCache { store, meta, .. } = move ec
+        store.close()
+        std.sync.Shared.release_mutex<TagIndexState>(move meta)
+    }
+    let cc_no: Vec<HeaderPair> = [HeaderPair { name: "cache-control", value: "private, no-store" }]
+    assert edge_cache_response_ttl_policy(ec, 200u16, cc_no) is .None
+
+    let cc_ok: Vec<HeaderPair> = [HeaderPair { name: "cache-control", value: "public, s-maxage=12" }]
+    let pol: Option<CacheTtlPolicy> = edge_cache_response_ttl_policy(ec, 200u16, cc_ok)
+    assert pol is .Some(_)
+    if pol is .Some(p) { assert p.fresh_ttl_ns == 12_000_000_000u64 }
+
+    let z_opt: Option<(Vec<u8>, str)> = compress_buffered_body(body.view_of(), negotiate_encoding(Option.Some("zstd, gzip")))
+    assert z_opt is .Some(_)
+    if z_opt is .Some((z_bytes, z_enc)) {
+        assert z_enc == "zstd"
+        assert z_bytes.len() < body.len()
+        let dec_z: Vec<u8> = std.compress.zstd.decompress(z_bytes.view_of(), 65536u64)?
+        assert std.bytes.eq(dec_z.view_of(), body.view_of())
+    }
+
+    let g_opt: Option<(Vec<u8>, str)> = compress_buffered_body(body.view_of(), negotiate_encoding(Option.Some("gzip")))
+    assert g_opt is .Some(_)
+    if g_opt is .Some((g_bytes, g_enc)) {
+        assert g_enc == "gzip"
+        assert g_bytes.len() < body.len()
+        let dec_g: Vec<u8> = std.compress.gzip.decompress(g_bytes.view_of(), 65536u64)?
+        assert std.bytes.eq(dec_g.view_of(), body.view_of())
+    }
+}
+
+// =========================================================================
+// Integration Test Helpers
+// =========================================================================
+
+priv struct TestHttpReply {
+    pub status: u16,
+    pub headers: Vec<HeaderPair>,
+    pub body: Vec<u8>,
+}
+
+priv fn test_bind_tcp_ch() -> (std.sync.Channel<std.os.Fd>, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = bind_tcp_listener(http.LOOPBACK, 0u16, false, 128i32)?
+    let port_res: Result<u16, std.sys.IoError> = try { Result.Ok(std.sys.Net.local_port(fd)?) } catch { e => Result.Err(e) }
+    match port_res {
+        Result.Ok(port) => {
+            let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+            if ch.try_send(move fd) is .Err(e) {
+                match move e {
+                    .Full { item } => std.sys.Net.close_quiet(move item),
+                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                }
+            }
+            (move ch, port)
+        },
+        Result.Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn test_bind_uds_ch(path: str) -> std.sync.Channel<std.os.Fd> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Unix.listen(path, 128i32)?
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; () } catch { _ => () }
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    if ch.try_send(move fd) is .Err(e) {
+        match move e {
+            .Full { item } => std.sys.Net.close_quiet(move item),
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        }
+    }
+    move ch
+}
+
+priv fn test_http_get_or_500(port: u16, path: str, headers: Vec<HeaderPair>) -> TestHttpReply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    test_http_req_or_500(port, "GET", path, headers, Vec.new())
+}
+
+priv fn test_http_req_or_500(
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+) -> TestHttpReply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    try { test_http_req(port, method, path, headers, body)? } catch {
+        _ => TestHttpReply { status: 0u16, headers: Vec.new(), body: Vec.new() },
+    }
+}
+
+priv fn test_h2c_req_or_500(
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+) -> TestHttpReply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    try { test_h2c_req(port, method, path, headers, body)? } catch {
+        _ => TestHttpReply { status: 0u16, headers: Vec.new(), body: Vec.new() },
+    }
+}
+
+priv fn test_http_get(port: u16, path: str, headers: Vec<HeaderPair>) -> TestHttpReply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError }
+{
+    test_http_req(port, "GET", path, headers, Vec.new())?
+}
+
+priv fn test_http_req(
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+) -> TestHttpReply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
+    let nd: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(
+        new_upstream_node("http://127.0.0.1:$port", "127.0.0.1:$port", "127.0.0.1", port, Option.None, 1u64),
+    )
+    defer release_shared_node(move nd)
+    let ureq: UpstreamRequest = UpstreamRequest { method: method.clone(), path_and_query: path.clone(), headers: headers.clone(), body: body.clone() }
+    let ur: UpstreamResponse = std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(nd, |n: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+        try { Result.Ok(send_h1_request(n, 2000u64, 4u64, ureq, 5000u64)?) } catch { e => Result.Err(e) }
+    })?
+    TestHttpReply { status: ur.status, headers: ur.headers, body: ur.body }
+}
+
+priv fn test_h2c_req(
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+) -> TestHttpReply needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
+    let nd: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(
+        new_upstream_node("http://127.0.0.1:$port", "127.0.0.1:$port", "127.0.0.1", port, Option.None, 1u64),
+    )
+    defer release_shared_node(move nd)
+    let ureq: UpstreamRequest = UpstreamRequest { method: method.clone(), path_and_query: path.clone(), headers: headers.clone(), body: body.clone() }
+    let ur: UpstreamResponse = std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(nd, |n: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+        try { Result.Ok(send_h2c_request(n, 2000u64, 512u32, 1024u32, ureq, 5000u64)?) } catch { e => Result.Err(e) }
+    })?
+    TestHttpReply { status: ur.status, headers: ur.headers, body: ur.body }
+}
+
+priv fn serve_test_h1_conn(
+    raw_c: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    handler: |InboundRequest| -> GatewayResponse from { handler },
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if s_now { break }
+        if rx.len() > 0u64 {
+            match try_parse_h1_request(rx.view_of(), 4u64 * 1024u64 * 1024u64) {
+                H1ParseStep.Ready { req, consumed, keep_alive } => {
+                    if consumed >= rx.len() { rx.clear() } else {
+                        let rem: Vec<u8> = rx.view_of()[consumed..rx.len()].to_vec()
+                        rx.clear(); rx.push_bytes(rem.view_of())
+                    }
+                    let resp: GatewayResponse = handler(req)
+                    tx.clear()
+                    write_gateway_response_h1(mut tx, resp, !keep_alive)
+                    let ok_s: bool = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 5_000_000_000u64)?; true } catch { _ => false }
+                    if !ok_s || !keep_alive { break }
+                    continue
+                },
+                H1ParseStep.Refused { .. } => break,
+                H1ParseStep.More => (),
+            }
+        }
+        let n: i64 = recv_some_srv(raw_c, mut rx, 16384u64, monotonic_ns() + 500_000_000u64)
+        if n == 0i64 { break }
+        if n < 0i64 {
+            let s2: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+                a.load(std.sync.Ordering.Acquire)
+            })
+            if s2 { break }
+        }
+    }
+    let cf: std.os.Fd = std.os.from_raw(raw_c)
+    std.sys.Net.close_quiet(move cf)
+}
+
+priv fn run_mock_uds_h1_loop(
+    move lfd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    handler: |InboundRequest| -> GatewayResponse from { handler },
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let raw_lfd: i32 = std.os.into_raw(move lfd)
+    defer {
+        let f: std.os.Fd = std.os.from_raw(raw_lfd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    loop {
+        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if s_now { break }
+        let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
+        if n == 0u64 { continue }
+        loop {
+            let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.accept(lf)?) } catch { _ => Option.None }
+            let _ = std.os.into_raw(move lf)
+            let .Some(cfd) = move acc else { break }
+            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+            let raw_c: i32 = std.os.into_raw(move cfd)
+            serve_test_h1_conn(raw_c, stop, |req: InboundRequest| -> GatewayResponse { handler(req) })
+        }
+    }
+}
+
+priv fn run_mock_h1_loop(
+    move lfd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    handler: |InboundRequest| -> GatewayResponse from { handler },
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_lfd: i32 = std.os.into_raw(move lfd)
+    defer {
+        let f: std.os.Fd = std.os.from_raw(raw_lfd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    loop {
+        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if s_now { break }
+        let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
+        if n == 0u64 { continue }
+        loop {
+            let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { _ => Option.None }
+            let _ = std.os.into_raw(move lf)
+            let .Some(cfd) = move acc else { break }
+            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+            let raw_c: i32 = std.os.into_raw(move cfd)
+            serve_test_h1_conn(raw_c, stop, |req: InboundRequest| -> GatewayResponse { handler(req) })
+        }
+    }
+}
+
+priv fn run_mock_h2c_loop(
+    move lfd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    handler: |InboundRequest| -> GatewayResponse from { handler },
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_lfd: i32 = std.os.into_raw(move lfd)
+    defer {
+        let f: std.os.Fd = std.os.from_raw(raw_lfd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    loop {
+        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if s_now { break }
+        let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
+        if n == 0u64 { continue }
+        let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { _ => Option.None }
+        let _ = std.os.into_raw(move lf)
+        let .Some(cfd) = move acc else { continue }
+        let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+        let raw_c: i32 = std.os.into_raw(move cfd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let h2cfg: http.H2Config = http.H2Config {
+            max_streams: 128u32,
+            max_body: 4u64 * 1024u64 * 1024u64,
+            max_send_body: 4u64 * 1024u64 * 1024u64,
+            max_buffered: 8u64 * 1024u64 * 1024u64,
+            max_send_buffered: 8u64 * 1024u64 * 1024u64,
+            initial_stream_window: 512u32 * 1024u32,
+            connection_window: 1024u32 * 1024u32,
+        }
+        let c: http.H2Conn = http.H2Conn.open(http.H2Role.Server, h2cfg, mut tx)
+        if tx.len() > 0u64 {
+            let _ = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 2_000_000_000u64)?; () } catch { _ => () }
+            tx.clear()
+        }
+        let at: u64 = 0u64
+        loop {
+            let s2: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+                a.load(std.sync.Ordering.Acquire)
+            })
+            if s2 { break }
+            let fatal: bool = false
+            let did: bool = false
+            loop {
+                let ev: Result<Option<http.H2Event>, bool> = try { Result.Ok(c.receive(rx.view_of(), mut at, mut tx)?) } catch { _ => Result.Err(true) }
+                if tx.len() > 0u64 {
+                    let ok: bool = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 2_000_000_000u64)?; true } catch { _ => false }
+                    tx.clear()
+                    if !ok { fatal = true; break }
+                }
+                match ev {
+                    Result.Err(_) => { fatal = true; break },
+                    Result.Ok(.None) => break,
+                    Result.Ok(.Some(http.H2Event.Message { stream, message })) => {
+                        did = true
+                        let inbound: InboundRequest = h2_message_to_inbound(message)
+                        let resp: GatewayResponse = handler(inbound)
+                        let h2r: http.H2Message = gateway_response_to_h2_message(resp)
+                        let ok_r: bool = try { c.respond(stream, move h2r, mut tx)?; true } catch { _ => false }
+                        if !ok_r { fatal = true; break }
+                        if tx.len() > 0u64 {
+                            let ok: bool = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 2_000_000_000u64)?; true } catch { _ => false }
+                            tx.clear()
+                            if !ok { fatal = true; break }
+                        }
+                    },
+                    Result.Ok(.Some(http.H2Event.GoAway { .. })) => { fatal = true; break },
+                    Result.Ok(.Some(_)) => { did = true },
+                }
+            }
+            if fatal { break }
+            if at > 0u64 && at == rx.len() { rx.clear(); at = 0u64 }
+            if did { continue }
+            let nr: i64 = recv_some_srv(raw_c, mut rx, 16384u64, monotonic_ns() + 200_000_000u64)
+            if nr == 0i64 { break }
+        }
+        let cf: std.os.Fd = std.os.from_raw(raw_c)
+        std.sys.Net.close_quiet(move cf)
+    }
+}
+
+// =========================================================================
+// E2E Test 1: Auth Cache, Singleflight Coalescing, Anti-Spoofing & HMAC-SHA256
+// =========================================================================
+
+test "e2e auth cache, singleflight, anti-spoofing, and HMAC-SHA256 signing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_ch, up_port) = test_bind_tcp_ch()?
+        defer up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (adm_ch, adm_port) = test_bind_tcp_ch()?
+        defer adm_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+service_name = \"oxide-gateway-test\"
+admin_listen = \"127.0.0.1:$adm_port\"
+
+[upstreams.app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[auth.verify]
+upstream = \"app\"
+path = \"/internal/verify\"
+forward_headers = [\"Authorization\"]
+cache_key_headers = [\"Authorization\"]
+cache_ttl_secs = 60
+respect_cache_control = true
+[auth.verify.copy_response_headers]
+x-user-id = \"X-User-Id\"
+x-roles = \"X-Roles\"
+[auth.verify.expose_response_headers]
+x-auth-cache = \"X-Auth-Cache\"
+[auth.verify.static_inject_headers]
+X-Gateway-Secret = \"gw-secret\"
+[auth.verify.hmac_signature]
+header = \"X-Gateway-Sig\"
+timestamp_header = \"X-Gateway-Ts\"
+secret = \"hmac-signing-key\"
+signed_headers = [\"X-User-Id\", \"X-Roles\"]
+
+[[routes]]
+prefix = \"/api/orders\"
+upstream = \"app\"
+auth = \"verify\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+        let auth_calls: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+        defer auth_calls.release()
+
+        scope {
+            let t_up: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let ac: std.sync.Shared<std.sync.Atomic<u64>> = auth_calls.share()
+                defer ac.release()
+                if up_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        if req.path == "/internal/verify" {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ac, |a: std.sync.Atomic<u64>| {
+                                let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                            })
+                            let tok: str = headers_get(req.headers, "authorization") ?? ""
+                            if tok == "Bearer valid-tok" {
+                                let h: Vec<HeaderPair> = [
+                                    HeaderPair { name: "x-user-id", value: "99" },
+                                    HeaderPair { name: "x-roles", value: "admin" },
+                                    HeaderPair { name: "x-auth-cache", value: "MISS" },
+                                ]
+                                return GatewayResponse { status: 200u16, headers: h, body: Vec.new() }
+                            }
+                            if tok == "Bearer nostore-tok" {
+                                let h: Vec<HeaderPair> = [
+                                    HeaderPair { name: "x-user-id", value: "77" },
+                                    HeaderPair { name: "x-roles", value: "user" },
+                                    HeaderPair { name: "cache-control", value: "no-store" },
+                                ]
+                                return GatewayResponse { status: 200u16, headers: h, body: Vec.new() }
+                            }
+                            return GatewayResponse {
+                                status: 401u16,
+                                headers: [HeaderPair { name: "content-type", value: "application/json" }],
+                                body: std.bytes.of_str("{\"error\":\"bad_token\"}"),
+                            }
+                        }
+                        let uid: str = headers_get(req.headers, "x-user-id") ?? ""
+                        let sec: str = headers_get(req.headers, "x-gateway-secret") ?? ""
+                        let sig: str = headers_get(req.headers, "x-gateway-sig") ?? ""
+                        let ts: str = headers_get(req.headers, "x-gateway-ts") ?? ""
+                        let body_s: str = "uid=$uid|sec=$sec|sig=$sig|ts=$ts"
+                        GatewayResponse {
+                            status: 200u16,
+                            headers: [HeaderPair { name: "content-type", value: "text/plain" }],
+                            body: std.bytes.of_str(body_s),
+                        }
+                    })
+                }
+            }
+
+            let t_gw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let af_opt: Option<std.os.Fd> = match adm_ch.try_recv() {
+                        .Ok(a) => Option.Some(move a),
+                        .Err(_) => Option.None,
+                    }
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, move af_opt, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(60i64))
+
+            let r_bad: TestHttpReply = test_http_get_or_500(pub_port, "/api/orders/1", [
+                HeaderPair { name: "authorization", value: "Bearer nope" },
+                HeaderPair { name: "x-user-id", value: "spoofed-root" },
+                HeaderPair { name: "x-gateway-secret", value: "fake" },
+            ])
+            let r1: TestHttpReply = test_http_get_or_500(pub_port, "/api/orders/1", [
+                HeaderPair { name: "authorization", value: "Bearer valid-tok" },
+                HeaderPair { name: "x-user-id", value: "spoofed-root" },
+                HeaderPair { name: "x-gateway-secret", value: "fake" },
+            ])
+            let r2: TestHttpReply = test_http_get_or_500(pub_port, "/api/orders/2", [
+                HeaderPair { name: "authorization", value: "Bearer valid-tok" },
+            ])
+            let total_auth_before_purge: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(auth_calls, |a: std.sync.Atomic<u64>| -> u64 {
+                a.load(std.sync.Ordering.Relaxed)
+            })
+            let rp: TestHttpReply = test_http_req_or_500(adm_port, "POST", "/_oxide/cache/purge", Vec.new(), Vec.new())
+            let r3: TestHttpReply = test_http_get_or_500(pub_port, "/api/orders/3", [
+                HeaderPair { name: "authorization", value: "Bearer valid-tok" },
+            ])
+            let total_auth_after_purge: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(auth_calls, |a: std.sync.Atomic<u64>| -> u64 {
+                a.load(std.sync.Ordering.Relaxed)
+            })
+            let r_ns: TestHttpReply = test_http_get_or_500(pub_port, "/api/orders/4", [
+                HeaderPair { name: "authorization", value: "Bearer nostore-tok" },
+            ])
+            let r_stats: TestHttpReply = test_http_get_or_500(adm_port, "/_oxide/stats", Vec.new())
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move t_gw)
+            let _ = std.tasks.Task.join_ok(move t_up)
+
+            assert r_bad.status == 401u16
+            assert r1.status == 200u16
+            let b1: str = std.text.from_utf8_lossy(r1.body.view_of())
+            assert contains_str(b1, "uid=99|sec=gw-secret|sig=")
+            let sig_pos: u64 = find_str_from(b1, "sig=", 0u64) ?? 0u64
+            let ts_pos: u64 = find_str_from(b1, "|ts=", 0u64) ?? 0u64
+            let sig_hex: str = b1[(sig_pos + 4u64)..ts_pos]
+            let ts_val: str = b1[(ts_pos + 4u64)..b1.len()]
+            assert sig_hex.len() == 64u64
+            let expected_msg: str = "$ts_val\nx-user-id:99\nx-roles:admin"
+            let hmac_tag: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str("hmac-signing-key").view_of(), std.bytes.of_str(expected_msg).view_of())
+            let expected_sig: str = hex_encode_lower(hmac_tag[0u64..32u64])
+            assert sig_hex == expected_sig
+            assert r2.status == 200u16
+            assert headers_get(r2.headers, "x-auth-cache") == Option.Some("GATEWAY-HIT")
+            assert total_auth_before_purge == 2u64
+            assert rp.status == 200u16
+            assert r3.status == 200u16
+            assert total_auth_after_purge == 3u64
+            assert r_ns.status == 200u16
+            assert contains_str(std.text.from_utf8_lossy(r_stats.body.view_of()), "\"cache_skipped_cache_control\":1")
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 2: h2c Upstream Multiplexing & OxidePHP 503 Draining Failover
+// =========================================================================
+
+test "e2e h2c upstream multiplexing and OxidePHP 503 draining failover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ch1, up1_port) = test_bind_tcp_ch()?
+        defer ch1.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (ch2, up2_port) = test_bind_tcp_ch()?
+        defer ch2.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pch, pub_port) = test_bind_tcp_ch()?
+        defer pch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+admin_listen = \"off\"
+
+[upstreams.oxide_h2c]
+servers = [\"http://127.0.0.1:$up1_port\", \"http://127.0.0.1:$up2_port\"]
+protocol = \"h2c\"
+h2c_connections = 1
+retries = 1
+[upstreams.oxide_h2c.health_check]
+path = \"/healthz\"
+interval_secs = 1
+timeout_ms = 500
+
+[[routes]]
+prefix = \"/api/h2\"
+upstream = \"oxide_h2c\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+        let draining1: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(true))
+        defer draining1.release()
+
+        scope {
+            let t1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let dr: std.sync.Shared<std.sync.Atomic<bool>> = draining1.share()
+                defer dr.release()
+                if ch1.try_recv() is .Ok(lfd) {
+                    run_mock_h2c_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        let is_d: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(dr, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Relaxed) })
+                        if req.path == "/healthz" && is_d {
+                            return GatewayResponse {
+                                status: 503u16,
+                                headers: [HeaderPair { name: "content-type", value: "application/json" }],
+                                body: std.bytes.of_str("{\"status\":\"draining\"}"),
+                            }
+                        }
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("node-1") }
+                    })
+                }
+            }
+
+            let t2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if ch2.try_recv() is .Ok(lfd) {
+                    run_mock_h2c_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        if req.path == "/healthz" {
+                            return GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("{\"status\":\"ok\"}") }
+                        }
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("node-2") }
+                    })
+                }
+            }
+
+            let tgw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, Option.None, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(350i64))
+
+            let replies: Vec<TestHttpReply> = Vec.new()
+            let i: u64 = 0u64
+            while i < 6u64 {
+                let r: TestHttpReply = if i % 2u64 == 0u64 {
+                    test_http_get_or_500(pub_port, "/api/h2/test", Vec.new())
+                } else {
+                    test_h2c_req_or_500(pub_port, "GET", "/api/h2/test", Vec.new(), Vec.new())
+                }
+                replies.push(r)
+                i += 1u64
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move tgw)
+            let _ = std.tasks.Task.join_ok(move t1)
+            let _ = std.tasks.Task.join_ok(move t2)
+
+            let j: u64 = 0u64
+            while j < replies.len() {
+                assert replies[j].status == 200u16
+                assert std.text.from_utf8_lossy(replies[j].body.view_of()) == "node-2"
+                j += 1u64
+            }
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 3: Standalone JWT + Edge Cache (HIT/MISS/STALE/SIE/Tags/ETag/zstd/Vary)
+// =========================================================================
+
+test "e2e standalone JWT, edge cache HIT/ETag/zstd/Vary, SWR/SIE, and surrogate tag purge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_ch, up_port) = test_bind_tcp_ch()?
+        defer up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (adm_ch, adm_port) = test_bind_tcp_ch()?
+        defer adm_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let jwt_secret: str = "e2e-jwt-secret-key"
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+admin_listen = \"127.0.0.1:$adm_port\"
+
+[cors]
+allow_origins = [\"https://shop.example.com\"]
+allow_methods = [\"GET\", \"POST\", \"OPTIONS\"]
+allow_headers = [\"Authorization\", \"X-Tenant-Id\"]
+
+[upstreams.catalog]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[auth.jwt_only]
+cache_ttl_secs = 30
+[auth.jwt_only.expose_response_headers]
+x-auth-cache = \"X-Auth-Cache\"
+[auth.jwt_only.jwt]
+mode = \"standalone\"
+algorithm = \"HS256\"
+secret = \"$jwt_secret\"
+[auth.jwt_only.jwt.claim_headers]
+sub = \"X-User-Id\"
+tenant = \"X-Tenant-Id\"
+
+[[routes]]
+prefix = \"/api/catalog\"
+upstream = \"catalog\"
+auth = \"jwt_only\"
+[routes.cache]
+ttl_secs = 1
+stale_while_revalidate_secs = 10
+stale_if_error_secs = 20
+cache_authenticated = true
+vary_headers = [\"X-Tenant-Id\"]
+compress = true
+
+[[routes]]
+prefix = \"/api/mutate\"
+upstream = \"catalog\"
+auth = \"jwt_only\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+        let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+        defer hits.release()
+        let fail_upstream: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer fail_upstream.release()
+
+        scope {
+            let tup: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let hc: std.sync.Shared<std.sync.Atomic<u64>> = hits.share()
+                defer hc.release()
+                let fu: std.sync.Shared<std.sync.Atomic<bool>> = fail_upstream.share()
+                defer fu.release()
+                if up_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        if req.path == "/api/mutate" {
+                            return GatewayResponse {
+                                status: 200u16,
+                                headers: [
+                                    HeaderPair { name: "x-oxide-purge-tags", value: "catalog-all" },
+                                    HeaderPair { name: "content-type", value: "application/json" },
+                                ],
+                                body: std.bytes.of_str("{\"mutated\":true}"),
+                            }
+                        }
+                        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fu, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Relaxed) })
+                        if should_fail {
+                            return GatewayResponse { status: 500u16, headers: Vec.new(), body: std.bytes.of_str("boom") }
+                        }
+                        let n: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(hc, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64 })
+                        let tid: str = headers_get(req.headers, "x-tenant-id") ?? "none"
+                        let uid: str = headers_get(req.headers, "x-user-id") ?? "none"
+                        let payload: str = "{\"hit\":$n,\"tenant\":\"$tid\",\"user\":\"$uid\",\"padding\":\"oxide-gateway-edge-cache-compression-test-payload-0123456789abcdefghijklmnopqrstuvwxyz0123456789-oxide-gateway-edge-cache-compression-test-payload-0123456789abcdefghijklmnopqrstuvwxyz0123456789-extra-padding-to-exceed-256-bytes\"}"
+                        GatewayResponse {
+                            status: 200u16,
+                            headers: [
+                                HeaderPair { name: "content-type", value: "application/json" },
+                                HeaderPair { name: "x-oxide-cache-tags", value: "catalog-all, tenant:$tid" },
+                                HeaderPair { name: "x-oxide-load", value: "in_flight=1, workers=4, draining=0" },
+                            ],
+                            body: std.bytes.of_str(payload),
+                        }
+                    })
+                }
+            }
+
+            let tgw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let af_opt: Option<std.os.Fd> = match adm_ch.try_recv() {
+                        .Ok(a) => Option.Some(move a),
+                        .Err(_) => Option.None,
+                    }
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, move af_opt, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(60i64))
+
+            let exp: u64 = unix_now_secs() + 600u64
+            let tok_a: str = jwt_sign_hs256("{\"sub\":\"u1\",\"tenant\":\"tA\",\"exp\":$exp}", jwt_secret.clone())
+            let tok_b: str = jwt_sign_hs256("{\"sub\":\"u2\",\"tenant\":\"tB\",\"exp\":$exp}", jwt_secret.clone())
+
+            let pre: TestHttpReply = test_http_req_or_500(pub_port, "OPTIONS", "/api/catalog/items", [
+                HeaderPair { name: "origin", value: "https://shop.example.com" },
+                HeaderPair { name: "access-control-request-method", value: "GET" },
+            ], Vec.new())
+            let r_unauth: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "origin", value: "https://shop.example.com" },
+            ])
+            let ra1: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_a" },
+                HeaderPair { name: "x-tenant-id", value: "spoofed-tenant" },
+                HeaderPair { name: "accept-encoding", value: "zstd" },
+            ])
+            let etag_a: str = headers_get(ra1.headers, "etag") ?? ""
+            let ra_304: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_a" },
+                HeaderPair { name: "if-none-match", value: etag_a.clone() },
+            ])
+            let rb1: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_b" },
+            ])
+
+            std.time.sleep(std.time.millis(1100i64))
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_upstream, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let ra_sie: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_a" },
+            ])
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_upstream, |a: std.sync.Atomic<bool>| { a.store(false, std.sync.Ordering.Release) })
+            let r_mut: TestHttpReply = test_http_req_or_500(pub_port, "POST", "/api/mutate", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_a" },
+            ], Vec.new())
+            let ra_after_purge: TestHttpReply = test_http_get_or_500(pub_port, "/api/catalog/items", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_a" },
+            ])
+            let r_tag_purge: TestHttpReply = test_http_req_or_500(adm_port, "POST", "/_oxide/cache/purge?tag=tenant:tA", Vec.new(), Vec.new())
+            let r_prom: TestHttpReply = test_http_get_or_500(adm_port, "/metrics", Vec.new())
+            let r_stats: TestHttpReply = test_http_get_or_500(adm_port, "/_oxide/stats", Vec.new())
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move tgw)
+            let _ = std.tasks.Task.join_ok(move tup)
+
+            assert pre.status == 204u16
+            assert headers_get(pre.headers, "access-control-allow-origin") == Option.Some("https://shop.example.com")
+            assert r_unauth.status == 401u16
+            assert headers_get(r_unauth.headers, "access-control-allow-origin") == Option.Some("https://shop.example.com")
+            assert ra1.status == 200u16
+            assert headers_get(ra1.headers, "x-gateway-cache") == Option.Some("MISS")
+            assert headers_get(ra1.headers, "content-encoding") == Option.Some("zstd")
+            assert headers_get(ra1.headers, "x-oxide-cache-tags") is .None
+            assert headers_get(ra1.headers, "x-oxide-load") is .None
+            assert etag_a.starts_with("W/\"")
+            let dec_a: str = std.text.from_utf8_lossy(std.compress.zstd.decompress(ra1.body.view_of(), 65536u64)?.view_of())
+            assert contains_str(dec_a, "\"tenant\":\"tA\"")
+            assert ra_304.status == 304u16
+            assert headers_get(ra_304.headers, "x-gateway-cache") == Option.Some("HIT")
+            assert rb1.status == 200u16
+            assert headers_get(rb1.headers, "x-gateway-cache") == Option.Some("MISS")
+            assert contains_str(std.text.from_utf8_lossy(rb1.body.view_of()), "\"tenant\":\"tB\"")
+            assert ra_sie.status == 200u16
+            let st_hdr: str = headers_get(ra_sie.headers, "x-gateway-cache") ?? ""
+            assert st_hdr == "STALE" || st_hdr == "STALE-IF-ERROR"
+            assert r_mut.status == 200u16
+            assert headers_get(r_mut.headers, "x-oxide-purge-tags") is .None
+            assert ra_after_purge.status == 200u16
+            assert headers_get(ra_after_purge.headers, "x-gateway-cache") == Option.Some("MISS")
+            assert r_tag_purge.status == 200u16
+            assert contains_str(std.text.from_utf8_lossy(r_tag_purge.body.view_of()), "\"evicted\":1")
+            assert r_prom.status == 200u16
+            let prom_s: str = std.text.from_utf8_lossy(r_prom.body.view_of())
+            assert contains_str(prom_s, "oxide_gateway_request_duration_seconds_bucket{route=\"prefix:/api/catalog\"")
+            assert contains_str(prom_s, "oxide_gateway_edge_cache_tag_purges_total")
+            assert r_stats.status == 200u16
+            let stats_s: str = std.text.from_utf8_lossy(r_stats.body.view_of())
+            assert contains_str(stats_s, "\"jwt_local_hits\":")
+            assert contains_str(stats_s, "\"edge_cache_tag_purges\":")
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 4: Overload Shedding, Buffering/Compression, Deadline & Live Reload
+// =========================================================================
+
+test "e2e overload shedding, response compression, X-Oxide-Deadline-Ms, and live reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_ch, up_port) = test_bind_tcp_ch()?
+        defer up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (adm_ch, adm_port) = test_bind_tcp_ch()?
+        defer adm_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let tmp_cfg_path: str = "/tmp/oxide-gateway-reload-test-${monotonic_ns()}.toml"
+        let cfg_v1: str = "
+[server]
+admin_listen = \"127.0.0.1:$adm_port\"
+propagate_deadline = true
+
+[upstreams.app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+overload_in_flight_per_worker = 2.0
+
+[[routes]]
+prefix = \"/api/work\"
+upstream = \"app\"
+timeout_ms = 3500
+buffer_response_bytes = 65536
+compress = true
+"
+        let cfg_v2: str = "
+[server]
+admin_listen = \"127.0.0.1:$adm_port\"
+propagate_deadline = true
+
+[upstreams.app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[[routes]]
+prefix = \"/api/work\"
+upstream = \"app\"
+[routes.add_response_headers]
+X-Config-Gen = \"v2\"
+"
+        std.sys.Fs.write(tmp_cfg_path.clone(), std.bytes.of_str(cfg_v1))?
+        defer { let _ = try { std.sys.Fs.remove(tmp_cfg_path.clone())?; () } catch { _ => () } }
+
+        let cfg: GatewayConfig = load_config_file_with_env(tmp_cfg_path.clone(), Map.new<str, str>())?
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.Some(tmp_cfg_path.clone()), Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+        let overloaded: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer overloaded.release()
+
+        scope {
+            let tup: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let ov: std.sync.Shared<std.sync.Atomic<bool>> = overloaded.share()
+                defer ov.release()
+                if up_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        let dl: str = headers_get(req.headers, "x-oxide-deadline-ms") ?? "missing"
+                        let is_ov: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(ov, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Relaxed) })
+                        let load_hdr: str = if is_ov { "in_flight=12, workers=4, draining=0" } else { "in_flight=1, workers=4, draining=0" }
+                        let body_s: str = "{\"deadline\":\"$dl\",\"data\":\"oxide-gateway-buffered-compression-payload-01234567890123456789012345678901234567890123456789-oxide-gateway-buffered-compression-payload-01234567890123456789012345678901234567890123456789-oxide-gateway-buffered-compression-payload-extra-padding-well-over-256-bytes\"}"
+                        GatewayResponse {
+                            status: 200u16,
+                            headers: [
+                                HeaderPair { name: "content-type", value: "application/json" },
+                                HeaderPair { name: "x-oxide-load", value: load_hdr },
+                            ],
+                            body: std.bytes.of_str(body_s),
+                        }
+                    })
+                }
+            }
+
+            let tgw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let af_opt: Option<std.os.Fd> = match adm_ch.try_recv() {
+                        .Ok(a) => Option.Some(move a),
+                        .Err(_) => Option.None,
+                    }
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, move af_opt, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(60i64))
+
+            let r1: TestHttpReply = test_http_get_or_500(pub_port, "/api/work/1", [
+                HeaderPair { name: "accept-encoding", value: "gzip" },
+            ])
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(overloaded, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = test_http_get_or_500(pub_port, "/api/work/2", Vec.new())
+            let r_shed: TestHttpReply = test_http_get_or_500(pub_port, "/api/work/3", Vec.new())
+
+            let wrote_v2: bool = try { std.sys.Fs.write(tmp_cfg_path.clone(), std.bytes.of_str(cfg_v2))?; true } catch { _ => false }
+            let r_rel: TestHttpReply = test_http_req_or_500(adm_port, "POST", "/_oxide/reload", Vec.new(), Vec.new())
+            let r_v2: TestHttpReply = test_http_get_or_500(pub_port, "/api/work/4", Vec.new())
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move tgw)
+            let _ = std.tasks.Task.join_ok(move tup)
+
+            assert wrote_v2
+            assert r1.status == 200u16
+            assert headers_get(r1.headers, "content-encoding") == Option.Some("gzip")
+            let dec1: str = std.text.from_utf8_lossy(std.compress.gzip.decompress(r1.body.view_of(), 65536u64)?.view_of())
+            let dl_pos: u64 = find_str_from(dec1, "\"deadline\":\"", 0u64) ?? 0u64
+            let dl_end: u64 = find_byte_from(dec1, 34u8, dl_pos + 12u64) ?? 0u64
+            let dl_ms: u64 = parse_u64_slice(dec1, dl_pos + 12u64, dl_end) ?? 0u64
+            assert dl_ms > 2500u64 && dl_ms <= 3500u64
+            assert r_shed.status == 503u16
+            assert headers_get(r_shed.headers, "retry-after") == Option.Some("1")
+            assert r_rel.status == 200u16
+            assert r_v2.status == 200u16
+            assert headers_get(r_v2.headers, "x-config-gen") == Option.Some("v2")
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 5: Unix Domain Socket (unix://) Upstreams & Speculative Hedging
+// =========================================================================
+
+test "e2e unix domain socket upstream and speculative request hedging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let uds_path: str = "/tmp/oxide-gw-uds-test-${monotonic_ns()}.sock"
+        let _ = try { std.sys.Fs.remove(uds_path.clone())?; () } catch { _ => () }
+        let uds_ch: std.sync.Channel<std.os.Fd> = test_bind_uds_ch(uds_path.clone())?
+        defer uds_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        defer { let _ = try { std.sys.Fs.remove(uds_path.clone())?; () } catch { _ => () } }
+
+        let (slow_ch, slow_port) = test_bind_tcp_ch()?
+        defer slow_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (fast_ch, fast_port) = test_bind_tcp_ch()?
+        defer fast_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+admin_listen = \"off\"
+
+[upstreams.uds_app]
+servers = [\"unix://$uds_path\"]
+protocol = \"http1\"
+
+[upstreams.hedged_app]
+servers = [\"http://127.0.0.1:$slow_port\", \"http://127.0.0.1:$fast_port\"]
+protocol = \"http1\"
+hedge_after_ms = 40
+
+[[routes]]
+prefix = \"/uds\"
+upstream = \"uds_app\"
+
+[[routes]]
+prefix = \"/hedge\"
+upstream = \"hedged_app\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+
+        scope {
+            let t_uds: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if uds_ch.try_recv() is .Ok(lfd) {
+                    run_mock_uds_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-uds") }
+                    })
+                }
+            }
+
+            let t_slow: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if slow_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                        std.time.sleep(std.time.millis(350i64))
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-slow") }
+                    })
+                }
+            }
+
+            let t_fast: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if fast_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-fast") }
+                    })
+                }
+            }
+
+            let t_gw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, Option.None, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(60i64))
+
+            let r_uds: TestHttpReply = test_http_get_or_500(pub_port, "/uds/ping", Vec.new())
+            let t0: u64 = monotonic_ms()
+            let r_h1: TestHttpReply = test_http_get_or_500(pub_port, "/hedge/a", Vec.new())
+            let r_h2: TestHttpReply = test_http_get_or_500(pub_port, "/hedge/b", Vec.new())
+            let dt: u64 = monotonic_ms() - t0
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move t_gw)
+            let _ = std.tasks.Task.join_ok(move t_uds)
+            let _ = std.tasks.Task.join_ok(move t_slow)
+            let _ = std.tasks.Task.join_ok(move t_fast)
+
+            assert r_uds.status == 200u16
+            assert std.text.from_utf8_lossy(r_uds.body.view_of()) == "from-uds"
+            assert r_h1.status == 200u16
+            assert r_h2.status == 200u16
+            assert dt < 320u64
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 6: Pure-Blood TLS 1.3 Termination Sets X-Forwarded-Proto: https
+// =========================================================================
+
+priv const TEST_TLS_CHAIN: str = "-----BEGIN CERTIFICATE-----
+MIIBRDCB96ADAgECAhRkRfYntXqUlI88ZBMebiFElP72JTAFBgMrZXAwHjEcMBoG
+A1UEAwwTQmxvb2QgVExTIFRlc3QgUm9vdDAeFw0yNjEyMTAwNDUzMDJaFw0zNjEy
+MDcwNDUzMDJaMBcxFTATBgNVBAMMDGV4YW1wbGUudGVzdDAqMAUGAytlcAMhAJ2p
+p+nkd6XA+d2kK6CJwV48N7bZ/agb8J8aoMkEosBzo04wTDAXBgNVHREEEDAOggxl
+eGFtcGxlLnRlc3QwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l
+BAwwCgYIKwYBBQUHAwEwBQYDK2VwA0EA0Mp46vAq/gUWRoY7JoizCgen9vLspBSV
+etpnZH0iYL6mnh674VdmHKnuc252PQM+PLm52z5YnBTI5HxUcUtTCg==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBPzCB8qADAgECAhRizQfUnIUrdmjv2hgFmFVhaqRgPTAFBgMrZXAwHjEcMBoG
+A1UEAwwTQmxvb2QgVExTIFRlc3QgUm9vdDAeFw0yNjEyMTAwNDUzMDJaFw0zNjEy
+MDcwNDUzMDJaMB4xHDAaBgNVBAMME0Jsb29kIFRMUyBUZXN0IFJvb3QwKjAFBgMr
+ZXADIQBYxi/aTf0FXjwuWX9NXJxjWMLrZmLNDXN4A2MwHihfmqNCMEAwHQYDVR0O
+BBYEFAdhV/0vukdB07sMwxPQfVxsQwtLMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P
+AQH/BAQDAgEGMAUGAytlcANBAJvfL1KI9XRL0yhvEnkFvtmRZJNnRjpMKPf7Z4rt
+2bz8eGpp+8/+THhlFKZrAUWxkbGeZkLjgw5X9b5Dq0RCGgw=
+-----END CERTIFICATE-----
+"
+
+priv const TEST_TLS_KEY: str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIP40ISRjWDQljd8E0pddmzUmcrhUbPpEDzhO7foeqcGa
+-----END PRIVATE KEY-----
+"
+
+priv fn tls_client_get_str(port: u16, path: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let cfd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: http.LOOPBACK }, port }, Option.None)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(cfd) = move cfd_opt else { return "" }
+    let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+    let roots_opt: Option<tls.TrustStore> = try { Option.Some(tls.TrustStore.from_pem(std.bytes.of_str(TEST_TLS_CHAIN).view_of())?) } catch { _ => Option.None }
+    let .Some(roots) = roots_opt else { std.sys.Net.close_quiet(move cfd); return "" }
+    let ccfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: "example.test" },
+        roots,
+        alpn: ["http/1.1"],
+    }
+    let sv: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => { std.sys.Net.close_quiet(move cfd); return "" } }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 && si < sv.len() { seed[si] = sv[si]; si += 1u64 }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(ccfg, move cfd, seed, std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 })
+    let dl_hs: u64 = monotonic_ns() + 5_000_000_000u64
+    let stream_opt: Option<tls.io.Stream> = loop {
+        if std.sys.Clock.now() >= dl_hs { hs.close(); break Option.None }
+        let res: Result<tls.io.Drive, bool> = try { Result.Ok(hs.advance()?) } catch { _ => Result.Err(true) }
+        match move res {
+            Result.Err(_) => break Option.None,
+            Result.Ok(tls.io.Drive.Open { stream }) => break Option.Some(move stream),
+            Result.Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                let _ = poll_tls_fd(next_hs.borrow_fd(), next_hs.wants_write(), 100_000_000u64)
+                hs = move next_hs
+            },
+        }
+    }
+    let .Some(stream) = move stream_opt else { return "" }
+    let req_wire: str = "GET $path HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+    let (s2, ok_w) = tls_stream_send_all(move stream, std.bytes.of_str(req_wire).view_of(), monotonic_ns() + 5_000_000_000u64)
+    stream = move s2
+    if !ok_w { stream.close(); return "" }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rdl: u64 = monotonic_ns() + 5_000_000_000u64
+    loop {
+        if std.sys.Clock.now() >= rdl { break }
+        let (s3, fl) = stream.read(mut rx)
+        stream = move s3
+        match move fl {
+            tls.io.Flow.Moved { .. } => {
+                if contains_str(std.text.from_utf8_lossy(rx.view_of()), "proto=") { break }
+            },
+            tls.io.Flow.Blocked => {
+                let _ = poll_tls_fd(stream.borrow_fd(), stream.wants_write(), 100_000_000u64)
+            },
+            tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break,
+        }
+    }
+    stream.close()
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+test "e2e TLS 1.3 termination sets X-Forwarded-Proto: https" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cert_path: str = "/tmp/oxide-gw-tls-cert-${monotonic_ns()}.pem"
+        let key_path: str = "/tmp/oxide-gw-tls-key-${monotonic_ns()}.pem"
+        std.sys.Fs.write(cert_path.clone(), std.bytes.of_str(TEST_TLS_CHAIN))?
+        std.sys.Fs.write(key_path.clone(), std.bytes.of_str(TEST_TLS_KEY))?
+        defer {
+            let _ = try { std.sys.Fs.remove(cert_path.clone())?; () } catch { _ => () }
+            let _ = try { std.sys.Fs.remove(key_path.clone())?; () } catch { _ => () }
+        }
+
+        let (up_ch, up_port) = test_bind_tcp_ch()?
+        defer up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+admin_listen = \"off\"
+[server.tls]
+cert_file = \"$cert_path\"
+key_file = \"$key_path\"
+
+[upstreams.app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[[routes]]
+prefix = \"/secure\"
+upstream = \"app\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+
+        scope {
+            let tup: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if up_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        let proto: str = headers_get(req.headers, "x-forwarded-proto") ?? "none"
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("proto=$proto") }
+                    })
+                }
+            }
+
+            let tgw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, Option.None, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(60i64))
+            let resp_txt: str = tls_client_get_str(pub_port, "/secure/hello")
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move tgw)
+            let _ = std.tasks.Task.join_ok(move tup)
+
+            assert contains_str(resp_txt, "HTTP/1.1 200 OK")
+            assert contains_str(resp_txt, "proto=https")
+        }
+    }
+}
+
+// =========================================================================
+// E2E Test 7: JWT Prefilter, Direct Redis Hit, Write-Through & Pub/Sub Purge
+// =========================================================================
+
+priv struct MockRedisState {
+    pub kv: Map<str, str>,
+    pub sub_fds: Vec<i32>,
+    pub sets: u64,
+}
+
+priv fn resp_parse_cmd(buf: [u8]) -> Option<(Vec<str>, u64)> {
+    if buf.len() == 0u64 || buf[0u64] != 42u8 { return Option.None }
+    let s: str = std.text.from_utf8_lossy(buf)
+    let .Some(crlf) = find_str_from(s, "\r\n", 1u64) else { return Option.None }
+    let .Some(n_args) = parse_u64_slice(s, 1u64, crlf) else { return Option.None }
+    let pos: u64 = crlf + 2u64
+    let out: Vec<str> = Vec.with_capacity<str>(n_args)
+    let i: u64 = 0u64
+    while i < n_args {
+        if pos >= buf.len() || buf[pos] != 36u8 { return Option.None }
+        let .Some(l_end) = find_str_from(s, "\r\n", pos + 1u64) else { return Option.None }
+        let .Some(blen) = parse_u64_slice(s, pos + 1u64, l_end) else { return Option.None }
+        let d_start: u64 = l_end + 2u64
+        let d_end: u64 = d_start + blen
+        if d_end + 2u64 > buf.len() { return Option.None }
+        out.push(std.text.from_utf8_lossy(buf[d_start..d_end]))
+        pos = d_end + 2u64
+        i += 1u64
+    }
+    Option.Some((out, pos))
+}
+
+priv fn serve_mock_redis_conn(
+    move cfd: std.os.Fd,
+    sf: std.sync.Shared<std.sync.Atomic<bool>>,
+    st_ref: std.sync.Shared<std.sync.Mutex<MockRedisState>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+    let raw_c: i32 = std.os.into_raw(move cfd)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(sf, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+        if s_now { break }
+        if rx.len() > 0u64 {
+            if resp_parse_cmd(rx.view_of()) is .Some((args, used)) {
+                if used >= rx.len() { rx.clear() } else {
+                    let rem: Vec<u8> = rx.view_of()[used..rx.len()].to_vec()
+                    rx.clear(); rx.push_bytes(rem.view_of())
+                }
+                if args.len() == 0u64 { continue }
+                let cmd: str = to_ascii_upper(args[0u64].clone())
+                tx.clear()
+                if cmd == "PING" {
+                    tx.push_str("+PONG\r\n")
+                } else if cmd == "HELLO" {
+                    tx.push_str("-ERR unknown command\r\n")
+                } else if cmd == "GET" && args.len() >= 2u64 {
+                    let k: str = args[1u64].clone()
+                    let val_opt: Option<str> = std.sync.Shared.with_mutex<MockRedisState, Option<str>>(st_ref, |mut m: MockRedisState| -> Option<str> {
+                        try { Option.Some(m.kv.get(k.clone())?) } catch { _ => Option.None }
+                    })
+                    match val_opt {
+                        .Some(v) => {
+                            tx.push_byte(36u8)
+                            tx.push_str("${v.len()}\r\n$v\r\n")
+                        },
+                        .None => {
+                            tx.push_byte(36u8)
+                            tx.push_str("-1\r\n")
+                        },
+                    }
+                } else if (cmd == "SET" || cmd == "SETEX") && args.len() >= 3u64 {
+                    let k: str = args[1u64].clone()
+                    let v: str = if cmd == "SETEX" && args.len() >= 4u64 { args[3u64].clone() } else { args[2u64].clone() }
+                    std.sync.Shared.with_mutex<MockRedisState, ()>(st_ref, |mut m: MockRedisState| {
+                        m.kv.insert(k, v)
+                        m.sets += 1u64
+                    })
+                    tx.push_str("+OK\r\n")
+                } else if cmd == "SUBSCRIBE" && args.len() >= 2u64 {
+                    let cname: str = args[1u64].clone()
+                    std.sync.Shared.with_mutex<MockRedisState, ()>(st_ref, |mut m: MockRedisState| {
+                        m.sub_fds.push(raw_c)
+                    })
+                    tx.push_str("*3\r\n")
+                    tx.push_byte(36u8)
+                    tx.push_str("9\r\nsubscribe\r\n")
+                    tx.push_byte(36u8)
+                    tx.push_str("${cname.len()}\r\n$cname\r\n:1\r\n")
+                } else {
+                    tx.push_str("+OK\r\n")
+                }
+                if tx.len() > 0u64 {
+                    let ok_s: bool = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 2_000_000_000u64)?; true } catch { _ => false }
+                    if !ok_s { break }
+                }
+                continue
+            }
+        }
+        let nr: i64 = recv_some_srv(raw_c, mut rx, 4096u64, monotonic_ns() + 100_000_000u64)
+        if nr == 0i64 { break }
+    }
+    let cf: std.os.Fd = std.os.from_raw(raw_c)
+    std.sys.Net.close_quiet(move cf)
+}
+
+priv fn run_mock_redis_loop(
+    move lfd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    rst: std.sync.Shared<std.sync.Mutex<MockRedisState>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let raw_lfd: i32 = std.os.into_raw(move lfd)
+    defer {
+        let f: std.os.Fd = std.os.from_raw(raw_lfd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(16u64)
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            wi += 1u64
+            workers.push_linear(fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let st_ref: std.sync.Shared<std.sync.Mutex<MockRedisState>> = rst.share()
+                defer std.sync.Shared.release_mutex<MockRedisState>(move st_ref)
+                loop {
+                    match ch.recv_timeout(100_000_000u64) {
+                        .Ok(cfd) => serve_mock_redis_conn(move cfd, sf, st_ref),
+                        .Err(std.sync.RecvTimeoutError.Timeout) => { if ch.is_closed() { break } },
+                        .Err(std.sync.RecvTimeoutError.Closed) => break,
+                    }
+                }
+            })
+        }
+
+        loop {
+            let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if s_now { break }
+            let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
+            if n == 0u64 { continue }
+            loop {
+                let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+                let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { _ => Option.None }
+                let _ = std.os.into_raw(move lf)
+                let .Some(cfd) = move acc else { break }
+                if ch.try_send(move cfd) is .Err(e) {
+                    match move e {
+                        .Full { item } => std.sys.Net.close_quiet(move item),
+                        .Closed { item } => std.sys.Net.close_quiet(move item),
+                    }
+                }
+            }
+        }
+        ch.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            let _ = std.tasks.Task.join_ok(move t)
+        })
+    }
+    ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+}
+
+test "e2e JWT prefilter, direct Redis auth hit, write-through, and Pub/Sub invalidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_ch, up_port) = test_bind_tcp_ch()?
+        defer up_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (red_ch, red_port) = test_bind_tcp_ch()?
+        defer red_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (pub_ch, pub_port) = test_bind_tcp_ch()?
+        defer pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        let (adm_ch, adm_port) = test_bind_tcp_ch()?
+        defer adm_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+
+        let jwt_secret: str = "prefilter-redis-secret"
+        let cfg: GatewayConfig = parse_config_toml_with_env("
+[server]
+admin_listen = \"127.0.0.1:$adm_port\"
+
+[upstreams.app]
+servers = [\"http://127.0.0.1:$up_port\"]
+protocol = \"http1\"
+
+[auth.tiered]
+upstream = \"app\"
+path = \"/internal/verify\"
+forward_headers = [\"Authorization\"]
+cache_key_headers = [\"Authorization\"]
+cache_ttl_secs = 60
+respect_cache_control = false
+[auth.tiered.copy_response_headers]
+x-user-id = \"X-User-Id\"
+[auth.tiered.expose_response_headers]
+x-auth-cache = \"X-Auth-Cache\"
+[auth.tiered.jwt]
+mode = \"prefilter\"
+algorithm = \"HS256\"
+secret = \"$jwt_secret\"
+[auth.tiered.redis]
+url = \"redis://127.0.0.1:$red_port\"
+key_template = \"auth:{jwt:sub}\"
+timeout_ms = 500
+write_through = true
+write_ttl_secs = 60
+invalidation_channel = \"oxide:auth:invalidate\"
+[auth.tiered.redis.json_headers]
+user_id = \"X-User-Id\"
+
+[[routes]]
+prefix = \"/api/tiered\"
+upstream = \"app\"
+auth = \"tiered\"
+", Map.new<str, str>())?
+
+        let state: std.sync.Shared<GatewayState> = new_gateway_state_with_env(cfg, Option.None, Map.new<str, str>(), false)?
+        defer release_gateway_state(move state)
+
+        let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+        defer stop.release()
+        let up_auth_calls: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+        defer up_auth_calls.release()
+
+        let init_kv: Map<str, str> = Map.new<str, str>()
+        init_kv.insert("auth:redis-user", "{\"user_id\":\"500\"}")
+        let rst: std.sync.Shared<std.sync.Mutex<MockRedisState>> = std.sync.Shared.new_mutex<MockRedisState>(MockRedisState {
+            kv: init_kv,
+            sub_fds: Vec.new(),
+            sets: 0u64,
+        })
+        defer std.sync.Shared.release_mutex<MockRedisState>(move rst)
+
+        scope {
+            let tred: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let rm: std.sync.Shared<std.sync.Mutex<MockRedisState>> = rst.share()
+                defer std.sync.Shared.release_mutex<MockRedisState>(move rm)
+                if red_ch.try_recv() is .Ok(lfd) {
+                    run_mock_redis_loop(move lfd, sf, rm)
+                }
+            }
+
+            let tup: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                let ac: std.sync.Shared<std.sync.Atomic<u64>> = up_auth_calls.share()
+                defer ac.release()
+                if up_ch.try_recv() is .Ok(lfd) {
+                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                        if req.path == "/internal/verify" {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ac, |a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                            return GatewayResponse {
+                                status: 200u16,
+                                headers: [HeaderPair { name: "x-user-id", value: "777" }],
+                                body: Vec.new(),
+                            }
+                        }
+                        let uid: str = headers_get(req.headers, "x-user-id") ?? "missing"
+                        GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("uid=$uid") }
+                    })
+                }
+            }
+
+            let tgw: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_ref: std.sync.Shared<GatewayState> = state.share()
+                defer release_gateway_state(move s_ref)
+                let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
+                defer sf.release()
+                if pub_ch.try_recv() is .Ok(pf) {
+                    let list: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    list.push_linear(move pf)
+                    let af_opt: Option<std.os.Fd> = match adm_ch.try_recv() {
+                        .Ok(a) => Option.Some(move a),
+                        .Err(_) => Option.None,
+                    }
+                    let _ = try { serve_gateway_with_listeners(s_ref, move list, move af_opt, sf, false)?; () } catch { _ => () }
+                }
+            }
+
+            std.time.sleep(std.time.millis(120i64))
+
+            let exp: u64 = unix_now_secs() + 600u64
+            let bad_jwt: str = jwt_sign_hs256("{\"sub\":\"redis-user\",\"exp\":$exp}", "wrong-key")
+            let tok_redis: str = jwt_sign_hs256("{\"sub\":\"redis-user\",\"exp\":$exp}", jwt_secret.clone())
+            let tok_miss: str = jwt_sign_hs256("{\"sub\":\"miss-user\",\"exp\":$exp}", jwt_secret)
+
+            // 1. Invalid JWT rejected at Tier 2a prefilter (zero Redis or upstream calls)
+            let r_rej: TestHttpReply = test_http_get_or_500(pub_port, "/api/tiered/1", [
+                HeaderPair { name: "authorization", value: "Bearer $bad_jwt" },
+            ])
+
+            // 2. Pre-seeded Redis user -> direct Tier 2b Redis hit (X-Auth-Cache: REDIS-HIT, zero upstream auth calls!)
+            let r_red: TestHttpReply = test_http_get_or_500(pub_port, "/api/tiered/2", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_redis" },
+            ])
+
+            // 3. Unseeded user -> Redis miss -> Tier 3 upstream call + write-through into Redis!
+            let r_wt: TestHttpReply = test_http_get_or_500(pub_port, "/api/tiered/3", [
+                HeaderPair { name: "authorization", value: "Bearer $tok_miss" },
+            ])
+
+            // 4. Push wildcard Pub/Sub invalidation from mock Redis to subscriber fd -> purges Tier 1 cache!
+            let sub_fd_opt: Option<i32> = std.sync.Shared.with_mutex<MockRedisState, Option<i32>>(rst, |mut m: MockRedisState| -> Option<i32> {
+                if m.sub_fds.len() > 0u64 { Option.Some(m.sub_fds[0u64]) } else { Option.None }
+            })
+            if sub_fd_opt is .Some(sfd) {
+                let push_msg: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_msg.push_str("*3\r\n")
+                push_msg.push_byte(36u8)
+                push_msg.push_str("7\r\nmessage\r\n")
+                push_msg.push_byte(36u8)
+                push_msg.push_str("21\r\noxide:auth:invalidate\r\n")
+                push_msg.push_byte(36u8)
+                push_msg.push_str("1\r\n*\r\n")
+                let _ = try { send_all_deadline_srv(sfd, push_msg, monotonic_ns() + 1_000_000_000u64)?; () } catch { _ => () }
+                std.time.sleep(std.time.millis(120i64))
+            }
+
+            let r_stats: TestHttpReply = test_http_get_or_500(adm_port, "/_oxide/stats", Vec.new())
+            let redis_sets: u64 = std.sync.Shared.with_mutex<MockRedisState, u64>(rst, |mut m: MockRedisState| -> u64 { m.sets })
+            let up_calls: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(up_auth_calls, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) })
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join_ok(move tgw)
+            let _ = std.tasks.Task.join_ok(move tup)
+            let _ = std.tasks.Task.join_ok(move tred)
+
+            assert r_rej.status == 401u16
+            assert r_red.status == 200u16
+            assert std.text.from_utf8_lossy(r_red.body.view_of()) == "uid=500"
+            assert headers_get(r_red.headers, "x-auth-cache") == Option.Some("REDIS-HIT")
+            assert r_wt.status == 200u16
+            assert std.text.from_utf8_lossy(r_wt.body.view_of()) == "uid=777"
+            assert up_calls == 1u64
+            assert redis_sets >= 1u64
+            let st_s: str = std.text.from_utf8_lossy(r_stats.body.view_of())
+            assert contains_str(st_s, "\"jwt_rejected\":1")
+            assert contains_str(st_s, "\"redis_hits\":1")
+            assert contains_str(st_s, "\"pubsub_invalidations\":1")
+        }
+    }
+}

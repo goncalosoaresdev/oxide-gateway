@@ -14,10 +14,10 @@ request_timeout_secs = 30
 drain_timeout_secs = 25
 request_id_header = "X-Request-Id"
 trust_forwarded_headers = true
-thread_per_core = true             # Shared-nothing current_thread Tokio per vCPU + worker-local pools
+thread_per_core = true             # Multi-worker SO_REUSEPORT mode sized to container vCPUs
 propagate_deadline = true          # Inject X-Oxide-Deadline-Ms budget for OxidePHP query/PHP timeouts
 
-# Optional standalone TLS termination (pure-Rust Rustls with ALPN h2 + http/1.1)
+# Optional standalone TLS 1.3 termination (pure-Blood TLS with ALPN h2 + http/1.1)
 # [server.tls]
 # cert_file = "/etc/oxide-gateway/tls/fullchain.pem"
 # key_file = "/etc/oxide-gateway/tls/privkey.pem"
@@ -104,7 +104,7 @@ open_duration_secs = 15
 
 # ---------------------------------------------------------------------------
 # Auth Verification Policy (replaces Nginx `auth_request` subrequests)
-# Caches verified auth context in Rust RAM (BLAKE3-hashed keys, singleflight
+# Caches verified auth context in gateway RAM (BLAKE3-hashed keys, singleflight
 # coalescing) and strips spoofed client headers automatically.
 # ---------------------------------------------------------------------------
 [auth.internal_verify]
@@ -208,7 +208,7 @@ upstream = "catalog_service"
 auth = "internal_verify"
 # Optional slow-client response buffering shield + edge compression for non-cached proxied routes:
 # buffer_response_bytes = 524288        # Drain responses <= 512 KiB fast to free PHP workers immediately
-# compress = true                       # Offload zstd/gzip compression from OxidePHP to Rust edge
+# compress = true                       # Offload zstd/gzip compression from OxidePHP to gateway edge
 # Optional edge GET response cache (zstd/gzip + ETag 304 + SWR/SIE, tenant-partitioned)
 # [routes.cache]
 # ttl_secs = 15

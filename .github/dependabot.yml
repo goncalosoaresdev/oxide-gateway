@@ -12,19 +12,6 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
-    labels:
-      - "dependencies"
-    groups:
-      cargo-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

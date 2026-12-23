@@ -1,0 +1,794 @@
+namespace oxide_gateway
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JwtAlg {
+    Hs256,
+    Hs384,
+    Hs512,
+    Rs256,
+    Rs384,
+    Rs512,
+    Es256,
+    Es384,
+    EdDsa,
+}
+
+pub enum JwtKeyMaterial {
+    Hmac { secret: Vec<u8> },
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    Ec { curve: tls.Curve, point: Vec<u8> },
+    Ed25519 { pub_key: [u8; 32] },
+}
+
+pub struct JwkEntry {
+    pub kid: Option<str>,
+    pub key: JwtKeyMaterial,
+}
+
+pub struct JwksState {
+    pub keys: Vec<JwkEntry>,
+    pub fetched_at_ms: u64,
+}
+
+pub struct JwksCache {
+    pub url: str,
+    pub refresh_ttl_ms: u64,
+    pub state: std.sync.Shared<std.sync.Mutex<JwksState>>,
+}
+
+pub enum JwtKeySource {
+    Static { key: JwtKeyMaterial },
+    Jwks { cache: JwksCache },
+}
+
+pub struct JwtVerified {
+    pub claims: std.json.Value,
+    pub headers: Vec<HeaderPair>,
+    pub remaining_ttl_secs: Option<u64>,
+}
+
+pub enum JwtVerifyResult {
+    Ok { verified: JwtVerified },
+    MissingToken,
+    InvalidToken { reason: str },
+    JwksUnavailable { message: str },
+}
+
+pub struct CompiledJwtVerifier {
+    pub mode: JwtMode,
+    pub alg: JwtAlg,
+    pub header: str,
+    pub scheme_prefix: Option<str>,
+    pub cache_header_value: str,
+    pub issuers: Vec<str>,
+    pub audiences: Vec<str>,
+    pub leeway_secs: u64,
+    pub claim_headers: Vec<(str, str)>,
+    pub key_source: JwtKeySource,
+}
+
+pub fn parse_jwt_alg(raw: str) -> JwtAlg fails { ConfigError } {
+    let u: str = to_ascii_upper(trim_ascii(raw))
+    if u == "HS256" { JwtAlg.Hs256 }
+    else if u == "HS384" { JwtAlg.Hs384 }
+    else if u == "HS512" { JwtAlg.Hs512 }
+    else if u == "RS256" { JwtAlg.Rs256 }
+    else if u == "RS384" { JwtAlg.Rs384 }
+    else if u == "RS512" { JwtAlg.Rs512 }
+    else if u == "ES256" { JwtAlg.Es256 }
+    else if u == "ES384" { JwtAlg.Es384 }
+    else if u == "EDDSA" { JwtAlg.EdDsa }
+    else { fail ConfigError { message: "Unsupported JWT algorithm '$raw'" } }
+}
+
+priv fn jwt_alg_name(alg: JwtAlg) -> str {
+    match alg {
+        JwtAlg.Hs256 => "HS256",
+        JwtAlg.Hs384 => "HS384",
+        JwtAlg.Hs512 => "HS512",
+        JwtAlg.Rs256 => "RS256",
+        JwtAlg.Rs384 => "RS384",
+        JwtAlg.Rs512 => "RS512",
+        JwtAlg.Es256 => "ES256",
+        JwtAlg.Es384 => "ES384",
+        JwtAlg.EdDsa => "EdDSA",
+    }
+}
+
+priv fn is_hmac_alg(alg: JwtAlg) -> bool {
+    alg == JwtAlg.Hs256 || alg == JwtAlg.Hs384 || alg == JwtAlg.Hs512
+}
+
+// =========================================================================
+// Minimal ASN.1 DER + PEM public key parser (SPKI / PKCS#1 RSA / EC / Ed25519)
+// =========================================================================
+
+priv fn der_read_tlv(data: [u8], pos: u64) -> Option<(u8, u64, u64, u64)> {
+    let n: u64 = data.len()
+    if pos + 2u64 > n { return Option.None }
+    let tag: u8 = data[pos]
+    let len_b: u8 = data[pos + 1u64]
+    let vstart: u64 = pos + 2u64
+    let vlen: u64 = 0u64
+    if (len_b & 0x80u8) == 0u8 {
+        vlen = len_b.to_u64()
+    } else {
+        let num_octets: u64 = (len_b & 0x7Fu8).to_u64()
+        if num_octets == 0u64 || num_octets > 4u64 || vstart + num_octets > n {
+            return Option.None
+        }
+        let i: u64 = 0u64
+        while i < num_octets {
+            vlen = (vlen << 8u64) | data[vstart + i].to_u64()
+            i += 1u64
+        }
+        vstart = vstart + num_octets
+    }
+    let vend: u64 = vstart + vlen
+    if vend > n { return Option.None }
+    Option.Some((tag, vstart, vend, vend))
+}
+
+priv fn decode_pem_der(pem: str) -> Vec<u8> fails { ConfigError } {
+    let lines: Vec<str> = split_byte(pem, 10u8)
+    let b64: std.bytes.Bytes = std.bytes.Bytes.new()
+    let inside: bool = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = trim_ascii(lines[i].clone())
+        i += 1u64
+        if line.starts_with("-----BEGIN ") {
+            inside = true
+            continue
+        }
+        if line.starts_with("-----END ") {
+            break
+        }
+        if inside && line.len() > 0u64 {
+            b64.push_str(line)
+        }
+    }
+    if b64.len() == 0u64 {
+        fail ConfigError { message: "Invalid PEM: missing BEGIN/END block" }
+    }
+    try {
+        std.enc.base64_decode_vec(b64.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        _ => fail ConfigError { message: "Invalid base64 inside PEM public key" },
+    }
+}
+
+priv fn strip_der_int_leading_zero(bytes: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start + 1u64 < bytes.len() && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    bytes[start..bytes.len()].to_vec()
+}
+
+priv fn parse_rsa_pkcs1_der(der: [u8]) -> (Vec<u8>, Vec<u8>) fails { ConfigError } {
+    let .Some((t0, s0, e0, _)) = der_read_tlv(der, 0u64) else {
+        fail ConfigError { message: "Invalid RSA DER sequence" }
+    }
+    if t0 != 0x30u8 { fail ConfigError { message: "Expected DER SEQUENCE for RSA key" } }
+    let .Some((t1, s1, e1, n1)) = der_read_tlv(der, s0) else {
+        fail ConfigError { message: "Invalid RSA modulus DER integer" }
+    }
+    if t1 != 0x02u8 || n1 > e0 { fail ConfigError { message: "Expected RSA modulus INTEGER" } }
+    let .Some((t2, s2, e2, _)) = der_read_tlv(der, n1) else {
+        fail ConfigError { message: "Invalid RSA exponent DER integer" }
+    }
+    if t2 != 0x02u8 || e2 > e0 { fail ConfigError { message: "Expected RSA exponent INTEGER" } }
+    (strip_der_int_leading_zero(der[s1..e1]), strip_der_int_leading_zero(der[s2..e2]))
+}
+
+/// Extract BIT STRING payload from SubjectPublicKeyInfo (`SEQUENCE { AlgId, BIT STRING }`).
+priv fn spki_bit_string(der: [u8]) -> Option<Vec<u8>> {
+    let .Some((t0, s0, e0, _)) = der_read_tlv(der, 0u64) else { return Option.None }
+    if t0 != 0x30u8 { return Option.None }
+    let .Some((t1, _, _, n1)) = der_read_tlv(der, s0) else { return Option.None }
+    if t1 != 0x30u8 || n1 >= e0 { return Option.None }
+    let .Some((t2, s2, e2, _)) = der_read_tlv(der, n1) else { return Option.None }
+    if t2 != 0x03u8 || s2 >= e2 { return Option.None }
+    if der[s2] != 0u8 { return Option.None } // unused bits must be 0
+    Option.Some(der[(s2 + 1u64)..e2].to_vec())
+}
+
+pub fn decode_key_from_pem(alg: JwtAlg, pem: str) -> JwtKeyMaterial fails { ConfigError } {
+    let der: Vec<u8> = decode_pem_der(pem)?
+    match alg {
+        JwtAlg.Rs256 | JwtAlg.Rs384 | JwtAlg.Rs512 => {
+            // Supports both SubjectPublicKeyInfo (BEGIN PUBLIC KEY) and PKCS#1 (BEGIN RSA PUBLIC KEY)
+            let inner: Vec<u8> = match spki_bit_string(der.view_of()) {
+                .Some(bits) => bits,
+                .None => der,
+            }
+            let (n, e) = parse_rsa_pkcs1_der(inner.view_of())?
+            JwtKeyMaterial.Rsa { n, e }
+        },
+        JwtAlg.Es256 => {
+            let .Some(bits) = spki_bit_string(der.view_of()) else {
+                fail ConfigError { message: "Invalid EC P-256 SPKI PEM" }
+            }
+            if !tls.ec_point_valid(tls.Curve.P256, bits.view_of()) {
+                fail ConfigError { message: "Invalid P-256 public key point in PEM" }
+            }
+            JwtKeyMaterial.Ec { curve: tls.Curve.P256, point: bits }
+        },
+        JwtAlg.Es384 => {
+            let .Some(bits) = spki_bit_string(der.view_of()) else {
+                fail ConfigError { message: "Invalid EC P-384 SPKI PEM" }
+            }
+            if !tls.ec_point_valid(tls.Curve.P384, bits.view_of()) {
+                fail ConfigError { message: "Invalid P-384 public key point in PEM" }
+            }
+            JwtKeyMaterial.Ec { curve: tls.Curve.P384, point: bits }
+        },
+        JwtAlg.EdDsa => {
+            let .Some(bits) = spki_bit_string(der.view_of()) else {
+                fail ConfigError { message: "Invalid Ed25519 SPKI PEM" }
+            }
+            if bits.len() != 32u64 {
+                fail ConfigError { message: "Expected 32-byte Ed25519 public key in PEM" }
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            let i: u64 = 0u64
+            while i < 32u64 { pk[i] = bits[i]; i += 1u64 }
+            JwtKeyMaterial.Ed25519 { pub_key: pk }
+        },
+        _ => fail ConfigError {
+            message: "PEM public keys are only valid for asymmetric algorithms (RS*/ES*/EdDSA)",
+        },
+    }
+}
+
+/// Converts a JWT IEEE P1363 raw `r || s` ECDSA signature to ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+priv fn p1363_to_der_sig(raw: [u8], coord_len: u64) -> Option<Vec<u8>> {
+    if raw.len() != coord_len * 2u64 { return Option.None }
+    let r_slice: [u8] = raw[0u64..coord_len]
+    let s_slice: [u8] = raw[coord_len..(coord_len * 2u64)]
+
+    let r_start: u64 = 0u64
+    while r_start + 1u64 < coord_len && r_slice[r_start] == 0u8 { r_start += 1u64 }
+    let r_pad: bool = (r_slice[r_start] & 0x80u8) != 0u8
+    let r_len: u64 = (coord_len - r_start) + (if r_pad { 1u64 } else { 0u64 })
+
+    let s_start: u64 = 0u64
+    while s_start + 1u64 < coord_len && s_slice[s_start] == 0u8 { s_start += 1u64 }
+    let s_pad: bool = (s_slice[s_start] & 0x80u8) != 0u8
+    let s_len: u64 = (coord_len - s_start) + (if s_pad { 1u64 } else { 0u64 })
+
+    let seq_len: u64 = 2u64 + r_len + 2u64 + s_len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(seq_len + 4u64)
+    out.push_byte(0x30u8)
+    if seq_len < 128u64 {
+        out.push_byte(seq_len.to_u8())
+    } else {
+        out.push_byte(0x81u8)
+        out.push_byte(seq_len.to_u8())
+    }
+    out.push_byte(0x02u8)
+    out.push_byte(r_len.to_u8())
+    if r_pad { out.push_byte(0u8) }
+    out.push_bytes(r_slice[r_start..coord_len])
+    out.push_byte(0x02u8)
+    out.push_byte(s_len.to_u8())
+    if s_pad { out.push_byte(0u8) }
+    out.push_bytes(s_slice[s_start..coord_len])
+    Option.Some(out.view_of().to_vec())
+}
+
+priv fn base64url_decode_flex(input: str) -> Option<Vec<u8>> {
+    let t: str = trim_ascii(input)
+    let end: u64 = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == 61u8 { end -= 1u64 }
+    let unpadded: str = t[0u64..end]
+    let raw: Vec<u8> = std.bytes.of_str(unpadded.clone())
+    try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn verify_jwt_signature(alg: JwtAlg, key: JwtKeyMaterial, signing_input: [u8], sig: [u8]) -> bool {
+    match (alg, key) {
+        (JwtAlg.Hs256, JwtKeyMaterial.Hmac { secret }) => std.crypto.hmac_sha256_verify(secret.view_of(), signing_input, sig),
+        (JwtAlg.Hs384, JwtKeyMaterial.Hmac { secret }) => std.crypto.hmac_sha384_verify(secret.view_of(), signing_input, sig),
+        (JwtAlg.Hs512, JwtKeyMaterial.Hmac { secret }) => std.crypto.hmac_sha512_verify(secret.view_of(), signing_input, sig),
+        (JwtAlg.Rs256, JwtKeyMaterial.Rsa { n, e }) => {
+            let d: [u8; 32] = std.crypto.sha256(signing_input)
+            try { tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), tls.HashAlg.Sha256, d[0u64..32u64], sig)?; true }
+            catch { _ => false }
+        },
+        (JwtAlg.Rs384, JwtKeyMaterial.Rsa { n, e }) => {
+            let d: [u8; 48] = std.crypto.sha384(signing_input)
+            try { tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), tls.HashAlg.Sha384, d[0u64..48u64], sig)?; true }
+            catch { _ => false }
+        },
+        (JwtAlg.Rs512, JwtKeyMaterial.Rsa { n, e }) => {
+            let d: [u8; 64] = std.crypto.sha512(signing_input)
+            try { tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), tls.HashAlg.Sha512, d[0u64..64u64], sig)?; true }
+            catch { _ => false }
+        },
+        (JwtAlg.Es256, JwtKeyMaterial.Ec { curve: tls.Curve.P256, point }) => {
+            let .Some(der_sig) = p1363_to_der_sig(sig, 32u64) else { return false }
+            let d: [u8; 32] = std.crypto.sha256(signing_input)
+            try { tls.ecdsa_verify(tls.Curve.P256, point.view_of(), d[0u64..32u64], der_sig.view_of())?; true }
+            catch { _ => false }
+        },
+        (JwtAlg.Es384, JwtKeyMaterial.Ec { curve: tls.Curve.P384, point }) => {
+            let .Some(der_sig) = p1363_to_der_sig(sig, 48u64) else { return false }
+            let d: [u8; 48] = std.crypto.sha384(signing_input)
+            try { tls.ecdsa_verify(tls.Curve.P384, point.view_of(), d[0u64..48u64], der_sig.view_of())?; true }
+            catch { _ => false }
+        },
+        (JwtAlg.EdDsa, JwtKeyMaterial.Ed25519 { pub_key }) => {
+            std.crypto.ed25519_verify_bytes(pub_key, signing_input, sig) == std.crypto.SignatureCheck.Valid
+        },
+        _ => false,
+    }
+}
+
+pub fn compile_jwt_verifier(cfg: JwtAuthConfig) -> CompiledJwtVerifier needs { std.sys.Fs } fails { ConfigError } {
+    let alg: JwtAlg = parse_jwt_alg(cfg.algorithm.clone())?
+    let key_source: JwtKeySource = if cfg.secret is .Some(sec) {
+        if !is_hmac_alg(alg) {
+            fail ConfigError {
+                message: "JWT algorithm '${cfg.algorithm}' cannot use symmetric 'secret'",
+            }
+        }
+        JwtKeySource.Static { key: JwtKeyMaterial.Hmac { secret: std.bytes.of_str(sec) } }
+    } else if cfg.public_key_pem is .Some(pem) {
+        JwtKeySource.Static { key: decode_key_from_pem(alg, pem)? }
+    } else if cfg.public_key_file is .Some(path) {
+        let pem: str = try {
+            std.sys.Fs.read_text(path.clone())?
+        } catch {
+            _ => fail ConfigError { message: "Failed to read JWT public key file '$path'" },
+        }
+        JwtKeySource.Static { key: decode_key_from_pem(alg, pem)? }
+    } else if cfg.jwks_url is .Some(url) {
+        let ttl_ms: u64 = std.num.max<u64>(cfg.jwks_refresh_secs, 10u64) * 1000u64
+        let st: std.sync.Shared<std.sync.Mutex<JwksState>> = std.sync.Shared.new_mutex<JwksState>(JwksState {
+            keys: Vec.new(),
+            fetched_at_ms: 0u64,
+        })
+        JwtKeySource.Jwks { cache: JwksCache { url: url.clone(), refresh_ttl_ms: ttl_ms, state: move st } }
+    } else {
+        fail ConfigError { message: "JWT config requires secret, public_key_pem, public_key_file, or jwks_url" }
+    }
+
+    let scheme_t: str = trim_ascii(cfg.scheme.clone())
+    let scheme_prefix: Option<str> = if scheme_t.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some("$scheme_t ")
+    }
+
+    let claim_headers: Vec<(str, str)> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < cfg.claim_headers.len() {
+        let (cl, dst) = cfg.claim_headers[ci].clone()
+        claim_headers.push((cl, to_ascii_lower(dst)))
+        ci += 1u64
+    }
+
+    CompiledJwtVerifier {
+        mode: cfg.mode,
+        alg,
+        header: to_ascii_lower(cfg.header.clone()),
+        scheme_prefix,
+        cache_header_value: cfg.cache_header_value.clone(),
+        issuers: cfg.issuers.clone(),
+        audiences: cfg.audiences.clone(),
+        leeway_secs: cfg.leeway_secs,
+        claim_headers,
+        key_source,
+    }
+}
+
+pub fn jwt_extract_token(v: CompiledJwtVerifier, req_headers: Vec<HeaderPair>) -> Option<str> {
+    let .Some(raw0) = headers_get(req_headers, v.header.clone()) else { return Option.None }
+    let raw: str = trim_ascii(raw0)
+    if raw.len() == 0u64 { return Option.None }
+    match v.scheme_prefix.clone() {
+        .Some(prefix) => {
+            if raw.len() > prefix.len() && starts_with_ci(raw.clone(), prefix.clone()) {
+                let tok: str = trim_ascii(raw[prefix.len()..raw.len()].clone())
+                if tok.len() > 0u64 { Option.Some(tok) } else { Option.None }
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.Some(raw),
+    }
+}
+
+priv fn parse_jwk_entry(jwk: std.json.Value) -> Option<JwkEntry> {
+    let kid: Option<str> = match json_get_str(jwk.clone(), "kid") {
+        .Some(s) => Option.Some(s),
+        .None => Option.None,
+    }
+    let .Some(kty) = json_get_str(jwk.clone(), "kty") else { return Option.None }
+    if kty == "RSA" {
+        let .Some(n_s) = json_get_str(jwk.clone(), "n") else { return Option.None }
+        let .Some(e_s) = json_get_str(jwk, "e") else { return Option.None }
+        let .Some(n) = base64url_decode_flex(n_s) else { return Option.None }
+        let .Some(e) = base64url_decode_flex(e_s) else { return Option.None }
+        return Option.Some(JwkEntry { kid, key: JwtKeyMaterial.Rsa { n, e } })
+    }
+    if kty == "EC" {
+        let .Some(crv) = json_get_str(jwk.clone(), "crv") else { return Option.None }
+        let .Some(x_s) = json_get_str(jwk.clone(), "x") else { return Option.None }
+        let .Some(y_s) = json_get_str(jwk, "y") else { return Option.None }
+        let .Some(x) = base64url_decode_flex(x_s) else { return Option.None }
+        let .Some(y) = base64url_decode_flex(y_s) else { return Option.None }
+        let (curve, clen) = if crv == "P-256" {
+            (tls.Curve.P256, 32u64)
+        } else if crv == "P-384" {
+            (tls.Curve.P384, 48u64)
+        } else {
+            return Option.None
+        }
+        if x.len() != clen || y.len() != clen { return Option.None }
+        let pt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + clen * 2u64)
+        pt.push_byte(0x04u8)
+        pt.push_bytes(x.view_of())
+        pt.push_bytes(y.view_of())
+        return Option.Some(JwkEntry { kid, key: JwtKeyMaterial.Ec { curve, point: pt.view_of().to_vec() } })
+    }
+    if kty == "OKP" {
+        let .Some(crv) = json_get_str(jwk.clone(), "crv") else { return Option.None }
+        if crv != "Ed25519" { return Option.None }
+        let .Some(x_s) = json_get_str(jwk, "x") else { return Option.None }
+        let .Some(x) = base64url_decode_flex(x_s) else { return Option.None }
+        if x.len() != 32u64 { return Option.None }
+        let pk: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 { pk[i] = x[i]; i += 1u64 }
+        return Option.Some(JwkEntry { kid, key: JwtKeyMaterial.Ed25519 { pub_key: pk } })
+    }
+    if kty == "oct" {
+        let .Some(k_s) = json_get_str(jwk, "k") else { return Option.None }
+        let .Some(sec) = base64url_decode_flex(k_s) else { return Option.None }
+        return Option.Some(JwkEntry { kid, key: JwtKeyMaterial.Hmac { secret: sec } })
+    }
+    Option.None
+}
+
+priv fn jwks_lookup_in_list(keys: Vec<JwkEntry>, kid: Option<str>) -> Option<JwtKeyMaterial> {
+    if keys.len() == 0u64 { return Option.None }
+    if kid is .Some(want) {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i].kid == Option.Some(want.clone()) {
+                return Option.Some(keys[i].key.clone())
+            }
+            i += 1u64
+        }
+    }
+    Option.Some(keys[0u64].key.clone())
+}
+
+priv fn jwks_fetch_http(url: str) -> Vec<JwkEntry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { ConfigError } {
+    let fcfg: http.ClientFetchConfig = http.ClientFetchConfig.default()
+    fcfg.allow_http = true
+    fcfg.allow_private_ips = true
+    let req: http.ClientRequest = http.ClientRequest.get(url.clone()).with_timeout(http.ClientTimeout {
+        connect_ms: 2000u64,
+        headers_ms: 3000u64,
+        total_ms: 3000u64,
+        idle_ms: 2000u64,
+    })
+    let resp: http.ClientResponse = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail ConfigError { message: "JWKS HTTP fetch failed for '$url'" },
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail ConfigError { message: "JWKS endpoint returned HTTP ${resp.status}" }
+    }
+    let doc: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(resp.body.view_of())?
+    } catch {
+        _ => fail ConfigError { message: "Invalid JWKS JSON payload" },
+    }
+    let keys_val: std.json.Value = try {
+        doc.get("keys")?
+    } catch {
+        _ => fail ConfigError { message: "JWKS JSON missing 'keys' array" },
+    }
+    let out: Vec<JwkEntry> = Vec.new()
+    if keys_val is std.json.Value.List { items } {
+        let i: u64 = 0u64
+        while i < items.len() {
+            if parse_jwk_entry(items[i].clone()) is .Some(entry) {
+                out.push(entry)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn jwks_resolve_key(cache: JwksCache, kid: Option<str>) -> Result<JwtKeyMaterial, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+{
+    let now_ms: u64 = monotonic_ms()
+    let cached: Option<JwtKeyMaterial> = std.sync.Shared.with_mutex<JwksState, Option<JwtKeyMaterial>>(
+        cache.state,
+        |mut st: JwksState| -> Option<JwtKeyMaterial> {
+            if st.fetched_at_ms > 0u64 && now_ms < st.fetched_at_ms + cache.refresh_ttl_ms {
+                jwks_lookup_in_list(st.keys.clone(), kid.clone())
+            } else {
+                Option.None
+            }
+        },
+    )
+    if cached is .Some(k) { return Result.Ok(k) }
+
+    let fresh: Vec<JwkEntry> = try {
+        jwks_fetch_http(cache.url.clone())?
+    } catch {
+        ConfigError { message } => return Result.Err(message),
+    }
+    let now2: u64 = monotonic_ms()
+    let resolved: Option<JwtKeyMaterial> = std.sync.Shared.with_mutex<JwksState, Option<JwtKeyMaterial>>(
+        cache.state,
+        |mut st: JwksState| -> Option<JwtKeyMaterial> {
+            st.keys = fresh.clone()
+            st.fetched_at_ms = now2
+            jwks_lookup_in_list(st.keys.clone(), kid.clone())
+        },
+    )
+    match resolved {
+        .Some(k) => Result.Ok(k),
+        .None => Result.Err("No matching JWK found"),
+    }
+}
+
+pub fn jwt_verify_headers(
+    v: CompiledJwtVerifier,
+    req_headers: Vec<HeaderPair>,
+) -> JwtVerifyResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(token) = jwt_extract_token(v, req_headers) else {
+        return JwtVerifyResult.MissingToken
+    }
+    jwt_verify_token(v, token)
+}
+
+pub fn jwt_verify_token(
+    v: CompiledJwtVerifier,
+    token: str,
+) -> JwtVerifyResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(dot1) = find_byte_from(token.clone(), 46u8, 0u64) else {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT (missing first dot)" }
+    }
+    let .Some(dot2) = find_byte_from(token.clone(), 46u8, dot1 + 1u64) else {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT (missing second dot)" }
+    }
+    if find_byte_from(token.clone(), 46u8, dot2 + 1u64) is .Some(_) {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT (extra dot)" }
+    }
+
+    let hdr_b64: str = token[0u64..dot1]
+    let pay_b64: str = token[(dot1 + 1u64)..dot2]
+    let sig_b64: str = token[(dot2 + 1u64)..token.len()]
+
+    let .Some(hdr_bytes) = base64url_decode_flex(hdr_b64.clone()) else {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT header base64url" }
+    }
+    let hdr_json: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(hdr_bytes.view_of())?
+    } catch {
+        _ => return JwtVerifyResult.InvalidToken { reason: "Malformed JWT header JSON" },
+    }
+
+    let .Some(hdr_alg) = json_get_str(hdr_json.clone(), "alg") else {
+        return JwtVerifyResult.InvalidToken { reason: "JWT header missing alg" }
+    }
+    if !eq_ci(hdr_alg, jwt_alg_name(v.alg)) {
+        return JwtVerifyResult.InvalidToken { reason: "JWT alg mismatch" }
+    }
+    let kid: Option<str> = json_get_str(hdr_json, "kid")
+
+    let .Some(sig_bytes) = base64url_decode_flex(sig_b64.clone()) else {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT signature base64url" }
+    }
+
+    let key: JwtKeyMaterial = match v.key_source {
+        JwtKeySource.Static { key } => key.clone(),
+        JwtKeySource.Jwks { cache } => match jwks_resolve_key(cache, kid) {
+            Result.Ok(k) => k,
+            Result.Err(msg) => return JwtVerifyResult.JwksUnavailable { message: msg },
+        },
+    }
+
+    let signing_input: Vec<u8> = std.bytes.of_str(token[0u64..dot2].clone())
+    if !verify_jwt_signature(v.alg, key, signing_input.view_of(), sig_bytes.view_of()) {
+        return JwtVerifyResult.InvalidToken { reason: "JWT signature verification failed" }
+    }
+
+    let .Some(pay_bytes) = base64url_decode_flex(pay_b64.clone()) else {
+        return JwtVerifyResult.InvalidToken { reason: "Malformed JWT payload base64url" }
+    }
+    let claims: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(pay_bytes.view_of())?
+    } catch {
+        _ => return JwtVerifyResult.InvalidToken { reason: "Malformed JWT payload JSON" },
+    }
+
+    let now: u64 = unix_now_secs()
+    let leeway: u64 = v.leeway_secs
+
+    // Validate exp (required)
+    let .Some(exp_u64) = json_get_u64(claims.clone(), "exp") else {
+        return JwtVerifyResult.InvalidToken { reason: "Missing or invalid exp claim" }
+    }
+    if now > exp_u64 + leeway {
+        return JwtVerifyResult.InvalidToken { reason: "JWT expired" }
+    }
+
+    // Validate optional nbf
+    if json_get_u64(claims.clone(), "nbf") is .Some(nbf_u64) {
+        if now + leeway < nbf_u64 {
+            return JwtVerifyResult.InvalidToken { reason: "JWT not yet valid (nbf)" }
+        }
+    }
+
+    // Validate issuers if configured
+    if v.issuers.len() > 0u64 {
+        let .Some(iss) = json_get_str(claims.clone(), "iss") else {
+            return JwtVerifyResult.InvalidToken { reason: "Missing iss claim" }
+        }
+        let ok_iss: bool = false
+        let ii: u64 = 0u64
+        while ii < v.issuers.len() {
+            if v.issuers[ii] == iss { ok_iss = true; break }
+            ii += 1u64
+        }
+        if !ok_iss {
+            return JwtVerifyResult.InvalidToken { reason: "Issuer mismatch" }
+        }
+    }
+
+    // Validate audiences if configured
+    if v.audiences.len() > 0u64 {
+        let aud_ok: bool = false
+        if lookup_json_path(claims.clone(), "aud") is .Some(aud_v) {
+            match aud_v {
+                std.json.Value.Str { value: s } => {
+                    let ai: u64 = 0u64
+                    while ai < v.audiences.len() {
+                        if v.audiences[ai] == s { aud_ok = true; break }
+                        ai += 1u64
+                    }
+                },
+                std.json.Value.List { items } => {
+                    let li: u64 = 0u64
+                    while li < items.len() && !aud_ok {
+                        if items[li] is std.json.Value.Str { value: s } {
+                            let ai: u64 = 0u64
+                            while ai < v.audiences.len() {
+                                if v.audiences[ai] == s { aud_ok = true; break }
+                                ai += 1u64
+                            }
+                        }
+                        li += 1u64
+                    }
+                },
+                _ => (),
+            }
+        }
+        if !aud_ok {
+            return JwtVerifyResult.InvalidToken { reason: "Audience mismatch" }
+        }
+    }
+
+    let remaining_ttl_secs: Option<u64> = if exp_u64 > now {
+        Option.Some(exp_u64 - now)
+    } else {
+        Option.Some(0u64)
+    }
+
+    let headers: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(v.claim_headers.len())
+    let ci: u64 = 0u64
+    while ci < v.claim_headers.len() {
+        let (claim_path, dst_hdr) = v.claim_headers[ci].clone()
+        if lookup_json_path(claims.clone(), claim_path) is .Some(val) {
+            if json_value_to_header_string(val) is .Some(s) {
+                if is_valid_header_value(s.clone()) {
+                    headers.push(HeaderPair { name: dst_hdr, value: s })
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    JwtVerifyResult.Ok {
+        verified: JwtVerified { claims, headers, remaining_ttl_secs },
+    }
+}
+
+/// Helper to sign an HS256 JWT (used by unit/integration tests and tooling).
+pub fn jwt_sign_hs256(claims_json: str, secret: str) -> str {
+    let hdr_raw: Vec<u8> = std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let pay_raw: Vec<u8> = std.bytes.of_str(claims_json)
+    let hdr_b64: str = std.enc.base64_str(hdr_raw.view_of(), std.enc.Base64.UrlNoPad)
+    let pay_b64: str = std.enc.base64_str(pay_raw.view_of(), std.enc.Base64.UrlNoPad)
+    let signing_str: str = "$hdr_b64.$pay_b64"
+    let signing_bytes: Vec<u8> = std.bytes.of_str(signing_str.clone())
+    let sec_bytes: Vec<u8> = std.bytes.of_str(secret)
+    let tag: [u8; 32] = std.crypto.hmac_sha256(sec_bytes.view_of(), signing_bytes.view_of())
+    let sig_b64: str = std.enc.base64_str(tag[0u64..32u64], std.enc.Base64.UrlNoPad)
+    "$signing_str.$sig_b64"
+}
+
+pub fn json_get_str(root: std.json.Value, key: str) -> Option<str> {
+    let val: std.json.Value = try { root.get(key)? } catch { NotFound {} => return Option.None }
+    match val {
+        std.json.Value.Str { value } => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn json_get_u64(root: std.json.Value, key: str) -> Option<u64> {
+    let val: std.json.Value = try { root.get(key)? } catch { NotFound {} => return Option.None }
+    match val {
+        std.json.Value.Number { value: num } => {
+            if find_byte_from(num.text.clone(), 46u8, 0u64) is .Some(dot) {
+                parse_u64_slice(num.text, 0u64, dot)
+            } else {
+                parse_u64_simple(num.text)
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn json_get_f64(root: std.json.Value, key: str) -> Option<f64> {
+    let val: std.json.Value = try { root.get(key)? } catch { NotFound {} => return Option.None }
+    match val {
+        std.json.Value.Number { value: num } => parse_f64_simple(num.text),
+        _ => Option.None,
+    }
+}
+
+pub fn lookup_json_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let segs: Vec<str> = split_byte(path, 46u8)
+    let cur: std.json.Value = root.clone()
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let next: std.json.Value = try { cur.get(segs[i].clone())? } catch { NotFound {} => return Option.None }
+        cur = next
+        i += 1u64
+    }
+    Option.Some(cur)
+}
+
+pub fn json_value_to_header_string(val: std.json.Value) -> Option<str> {
+    match val {
+        std.json.Value.Null => Option.None,
+        std.json.Value.Str { value } => Option.Some(value.clone()),
+        std.json.Value.Number { value } => Option.Some(value.text.clone()),
+        std.json.Value.Bool { value } => Option.Some(if value { "1" } else { "0" }),
+        std.json.Value.List { items } => {
+            let parts: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    std.json.Value.Str { value } => parts.push(value),
+                    std.json.Value.Number { value } => parts.push(value.text),
+                    std.json.Value.Bool { value } => parts.push(if value { "true" } else { "false" }),
+                    _ => (),
+                }
+                i += 1u64
+            }
+            Option.Some(join_strs(parts, ","))
+        },
+        std.json.Value.Object { .. } => Option.Some(std.json.encode<std.json.Value>(val)),
+    }
+}

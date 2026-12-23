@@ -1,0 +1,388 @@
+namespace oxide_gateway
+
+pub const BIT_GET: u16 = 1u16
+pub const BIT_POST: u16 = 2u16
+pub const BIT_PUT: u16 = 4u16
+pub const BIT_PATCH: u16 = 8u16
+pub const BIT_DELETE: u16 = 16u16
+pub const BIT_HEAD: u16 = 32u16
+pub const BIT_OPTIONS: u16 = 64u16
+pub const BIT_ANY: u16 = 65535u16
+
+/// Single-instruction HTTP method matcher using a `u16` bitmask for standard methods.
+pub struct MethodMask {
+    pub bits: u16,
+    pub custom: Vec<str>,
+}
+
+priv fn method_bit_of_str(m: str) -> Option<u16> {
+    if eq_ci(m, "GET") { Option.Some(BIT_GET) }
+    else if eq_ci(m, "POST") { Option.Some(BIT_POST) }
+    else if eq_ci(m, "PUT") { Option.Some(BIT_PUT) }
+    else if eq_ci(m, "PATCH") { Option.Some(BIT_PATCH) }
+    else if eq_ci(m, "DELETE") { Option.Some(BIT_DELETE) }
+    else if eq_ci(m, "HEAD") { Option.Some(BIT_HEAD) }
+    else if eq_ci(m, "OPTIONS") { Option.Some(BIT_OPTIONS) }
+    else { Option.None }
+}
+
+pub fn compile_method_mask(methods: Vec<str>) -> MethodMask {
+    if methods.len() == 0u64 {
+        return MethodMask { bits: BIT_ANY, custom: Vec.new() }
+    }
+    let bits: u16 = 0u16
+    let custom: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < methods.len() {
+        let m: str = to_ascii_upper(trim_ascii(methods[i].clone()))
+        match method_bit_of_str(m.clone()) {
+            .Some(b) => { bits = bits | b },
+            .None => custom.push(m),
+        }
+        i += 1u64
+    }
+    MethodMask { bits, custom }
+}
+
+@inline
+pub fn method_mask_is_wildcard(mm: MethodMask) -> bool {
+    mm.bits == BIT_ANY
+}
+
+@inline
+pub fn method_mask_matches(mm: MethodMask, method: str) -> bool {
+    if mm.bits == BIT_ANY { return true }
+    if method_bit_of_str(method.clone()) is .Some(b) {
+        return (mm.bits & b) != 0u16
+    }
+    let i: u64 = 0u64
+    while i < mm.custom.len() {
+        if eq_ci(mm.custom[i], method) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Pre-linked route descriptor holding indices into snapshot registries (zero Map lookups on hot path).
+pub struct CompiledRoute {
+    pub index: u64,
+    pub name: str,
+    pub methods: MethodMask,
+    pub upstream_idx: u64,
+    pub auth_idx: Option<u64>,
+    pub rate_limiter_idx: Option<u64>,
+    pub edge_cache_idx: Option<u64>,
+    pub cors: Option<CompiledCors>,
+    pub strip_prefix: Option<str>,
+    pub timeout_ms: Option<u64>,
+    pub hedge_after_ms: Option<u64>,
+    pub buffer_response_bytes: Option<u64>,
+    pub compress: bool,
+    pub add_request_headers: Vec<HeaderPair>,
+    pub add_response_headers: Vec<HeaderPair>,
+    pub requires_trailing_slash: bool,
+    pub prefix_len: u64,
+}
+
+/// Arena-allocated segment Radix Trie node (zero pointer chasing, cache-friendly flat Vec).
+pub struct PrefixNode {
+    pub route_indices: Vec<u64>,
+    pub child_keys: Vec<str>,
+    pub child_nodes: Vec<u64>,
+}
+
+/// O(1) exact-match + O(path-depth) segment Radix Trie router.
+pub struct Router {
+    pub routes: Vec<CompiledRoute>,
+    pub exact_map: Map<str, Vec<u64>>,
+    pub trie: Vec<PrefixNode>,
+}
+
+priv fn new_prefix_node() -> PrefixNode {
+    PrefixNode {
+        route_indices: Vec.new(),
+        child_keys: Vec.new(),
+        child_nodes: Vec.new(),
+    }
+}
+
+priv fn trie_find_child(node: PrefixNode, seg: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < node.child_keys.len() {
+        if node.child_keys[i] == seg {
+            return Option.Some(node.child_nodes[i])
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn trie_get_or_insert_child(mut trie: Vec<PrefixNode>, node_idx: u64, seg: str) -> u64 {
+    if trie_find_child(trie[node_idx].clone(), seg.clone()) is .Some(existing) {
+        return existing
+    }
+    let next_idx: u64 = trie.len()
+    trie.push(new_prefix_node())
+    trie[node_idx].child_keys.push(seg.clone())
+    trie[node_idx].child_nodes.push(next_idx)
+    next_idx
+}
+
+priv fn route_precedes(a: CompiledRoute, b: CompiledRoute) -> bool {
+    if a.prefix_len != b.prefix_len {
+        return a.prefix_len > b.prefix_len
+    }
+    let aw: bool = method_mask_is_wildcard(a.methods.clone())
+    let bw: bool = method_mask_is_wildcard(b.methods.clone())
+    if aw != bw {
+        return !aw
+    }
+    a.index < b.index
+}
+
+priv fn sort_candidate_indices(mut indices: Vec<u64>, routes: Vec<CompiledRoute>) {
+    let n: u64 = indices.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = indices[i]
+        let j: u64 = i
+        while j > 0u64 && route_precedes(routes[key].clone(), routes[indices[j - 1u64]].clone()) {
+            indices[j] = indices[j - 1u64]
+            j -= 1u64
+        }
+        indices[j] = key
+        i += 1u64
+    }
+}
+
+pub fn compile_router(
+    route_cfgs: Vec<RouteConfig>,
+    upstream_names: Vec<str>,
+    upstream_default_hedges: Vec<Option<u64>>,
+    auth_names: Vec<str>,
+    global_cors: Option<CompiledCors>,
+) -> Router fails { ConfigError } {
+    let routes: Vec<CompiledRoute> = Vec.with_capacity<CompiledRoute>(route_cfgs.len())
+    let exact_map: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let trie: Vec<PrefixNode> = Vec.new()
+    trie.push(new_prefix_node())
+
+    let idx: u64 = 0u64
+    while idx < route_cfgs.len() {
+        let cfg: RouteConfig = route_cfgs[idx].clone()
+
+        let up_idx_opt: Option<u64> = Option.None
+        let ui: u64 = 0u64
+        while ui < upstream_names.len() {
+            if upstream_names[ui] == cfg.upstream {
+                up_idx_opt = Option.Some(ui)
+                break
+            }
+            ui += 1u64
+        }
+        let .Some(upstream_idx) = up_idx_opt else {
+            fail ConfigError { message: "Route #$idx references unknown upstream '${cfg.upstream}'" }
+        }
+
+        let auth_idx: Option<u64> = match cfg.auth.clone() {
+            .Some(an) => {
+                let found: Option<u64> = Option.None
+                let ai: u64 = 0u64
+                while ai < auth_names.len() {
+                    if auth_names[ai] == an {
+                        found = Option.Some(ai)
+                        break
+                    }
+                    ai += 1u64
+                }
+                let .Some(fi) = found else {
+                    fail ConfigError { message: "Route #$idx references unknown auth policy '$an'" }
+                }
+                Option.Some(fi)
+            },
+            .None => Option.None,
+        }
+
+        let cors: Option<CompiledCors> = match cfg.cors.clone() {
+            .Some(c) => Option.Some(compile_cors(c)?),
+            .None => global_cors.clone(),
+        }
+
+        let add_req: Vec<HeaderPair> = Vec.new()
+        let rqi: u64 = 0u64
+        while rqi < cfg.add_request_headers.len() {
+            let (k, v) = cfg.add_request_headers[rqi].clone()
+            add_req.push(HeaderPair { name: to_ascii_lower(k), value: v })
+            rqi += 1u64
+        }
+        let add_resp: Vec<HeaderPair> = Vec.new()
+        let rsi: u64 = 0u64
+        while rsi < cfg.add_response_headers.len() {
+            let (k, v) = cfg.add_response_headers[rsi].clone()
+            add_resp.push(HeaderPair { name: to_ascii_lower(k), value: v })
+            rsi += 1u64
+        }
+
+        let hedge_after_ms: Option<u64> = match cfg.hedge_after_ms {
+            .Some(0u64) => Option.None,
+            .Some(ms) => Option.Some(ms),
+            .None => upstream_default_hedges[upstream_idx],
+        }
+        let buffer_response_bytes: Option<u64> = match cfg.buffer_response_bytes {
+            .Some(0u64) => Option.None,
+            .Some(b) => Option.Some(b),
+            .None => Option.None,
+        }
+
+        let rate_limiter_idx: Option<u64> = if cfg.rate_limit is .Some(_) { Option.Some(idx) } else { Option.None }
+        let edge_cache_idx: Option<u64> = if cfg.cache is .Some(_) { Option.Some(idx) } else { Option.None }
+
+        if cfg.exact is .Some(ex) {
+            let rname: str = cfg.name.clone() ?? "exact:$ex"
+            routes.push(CompiledRoute {
+                index: idx,
+                name: rname,
+                methods: compile_method_mask(cfg.methods.clone()),
+                upstream_idx,
+                auth_idx,
+                rate_limiter_idx,
+                edge_cache_idx,
+                cors,
+                strip_prefix: cfg.strip_prefix.clone(),
+                timeout_ms: cfg.timeout_ms,
+                hedge_after_ms,
+                buffer_response_bytes,
+                compress: cfg.compress,
+                add_request_headers: add_req,
+                add_response_headers: add_resp,
+                requires_trailing_slash: false,
+                prefix_len: ex.len(),
+            })
+            let list: Vec<u64> = try { exact_map.get(ex.clone())? } catch { NotFound {} => Vec.new() }
+            list.push(idx)
+            sort_candidate_indices(mut list, routes.clone())
+            exact_map.insert(ex, list)
+        } else if cfg.prefix is .Some(pf) {
+            let req_slash: bool = pf.len() > 1u64 && pf.byte(pf.len() - 1u64) == 47u8
+            let rname: str = cfg.name.clone() ?? "prefix:$pf"
+            routes.push(CompiledRoute {
+                index: idx,
+                name: rname,
+                methods: compile_method_mask(cfg.methods.clone()),
+                upstream_idx,
+                auth_idx,
+                rate_limiter_idx,
+                edge_cache_idx,
+                cors,
+                strip_prefix: cfg.strip_prefix.clone(),
+                timeout_ms: cfg.timeout_ms,
+                hedge_after_ms,
+                buffer_response_bytes,
+                compress: cfg.compress,
+                add_request_headers: add_req,
+                add_response_headers: add_resp,
+                requires_trailing_slash: req_slash,
+                prefix_len: pf.len(),
+            })
+
+            let node_idx: u64 = 0u64
+            let trimmed: str = trim_slashes(pf.clone())
+            if trimmed.len() > 0u64 {
+                let segs: Vec<str> = split_byte(trimmed, 47u8)
+                let si: u64 = 0u64
+                while si < segs.len() {
+                    if segs[si].len() > 0u64 {
+                        node_idx = trie_get_or_insert_child(mut trie, node_idx, segs[si].clone())
+                    }
+                    si += 1u64
+                }
+            }
+            let rlist: Vec<u64> = trie[node_idx].route_indices.clone()
+            rlist.push(idx)
+            sort_candidate_indices(mut rlist, routes.clone())
+            trie[node_idx].route_indices = rlist
+        }
+        idx += 1u64
+    }
+
+    Router { routes, exact_map, trie }
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) == 47u8 { start += 1u64 }
+    let end: u64 = n
+    while end > start && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let sub: str = s[start..end]
+    sub.clone()
+}
+
+priv fn pick_matching_idx(candidates: Vec<u64>, routes: Vec<CompiledRoute>, method: str, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let ridx: u64 = candidates[i]
+        let r: CompiledRoute = routes[ridx].clone()
+        if !(r.requires_trailing_slash && path.len() < r.prefix_len) {
+            if method_mask_matches(r.methods, method.clone()) {
+                return Option.Some(ridx)
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn router_match(router: Router, method: str, path: str) -> Option<u64> {
+    // 1. O(1) exact match lookup (highest precedence)
+    if router.exact_map.len() > 0u64 {
+        let exact_opt: Option<Vec<u64>> = try {
+            Option.Some(router.exact_map.get(path.clone())?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        if exact_opt is .Some(cands) {
+            let i: u64 = 0u64
+            while i < cands.len() {
+                let ridx: u64 = cands[i]
+                if method_mask_matches(router.routes[ridx].methods.clone(), method.clone()) {
+                    return Option.Some(ridx)
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    // 2. O(path-depth) segment Radix Trie longest-prefix match
+    let best: Option<u64> = Option.None
+    let node_idx: u64 = 0u64
+    if router.trie[0u64].route_indices.len() > 0u64 && path.starts_with("/") {
+        if pick_matching_idx(router.trie[0u64].route_indices.clone(), router.routes.clone(), method.clone(), path.clone()) is .Some(ridx) {
+            best = Option.Some(ridx)
+        }
+    }
+
+    let rest: str = strip_prefix_str(path.clone(), "/") ?? path.clone()
+    if rest.len() > 0u64 {
+        let pos: u64 = 0u64
+        let n: u64 = rest.len()
+        while pos < n {
+            let end: u64 = find_byte_from(rest.clone(), 47u8, pos) ?? n
+            if end == pos { break }
+            let seg: str = rest[pos..end]
+            let .Some(next_idx) = trie_find_child(router.trie[node_idx].clone(), seg.clone()) else {
+                break
+            }
+            node_idx = next_idx
+            if router.trie[node_idx].route_indices.len() > 0u64 {
+                if pick_matching_idx(router.trie[node_idx].route_indices.clone(), router.routes.clone(), method.clone(), path.clone()) is .Some(ridx) {
+                    best = Option.Some(ridx)
+                }
+            }
+            if end >= n { break }
+            pos = end + 1u64
+        }
+    }
+
+    best
+}

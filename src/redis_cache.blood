@@ -1,0 +1,284 @@
+namespace oxide_gateway
+
+pub struct RedisAuthHit {
+    pub inject_headers: Vec<HeaderPair>,
+}
+
+pub enum RedisLookupResult {
+    Hit { hit: RedisAuthHit },
+    Miss,
+    Error { message: str },
+}
+
+pub enum KeySegment {
+    Literal { text: str },
+    TokenSha256,
+    TokenBlake3,
+    Header { name: str },
+    JwtClaim { claim: str },
+}
+
+pub struct CompiledRedisAuth {
+    pub url: str,
+    pub redis_cfg: redis.Config,
+    pub key_template: str,
+    pub key_segments: Vec<KeySegment>,
+    pub timeout_ms: u64,
+    pub json_headers: Vec<(str, str)>,
+    pub cache_header_value: str,
+    pub write_through: bool,
+    pub write_ttl_secs: u64,
+    pub invalidation_channel: Option<str>,
+    pub token_header: str,
+    pub hits: std.sync.Atomic<u64>,
+    pub misses: std.sync.Atomic<u64>,
+    pub errors: std.sync.Atomic<u64>,
+    pub invalidations: std.sync.Atomic<u64>,
+}
+
+pub fn compile_redis_auth(cfg: RedisAuthConfig) -> CompiledRedisAuth fails { ConfigError } {
+    let rcfg: redis.Config = try {
+        redis.Config.from_url(cfg.url.clone())?
+    } catch {
+        _ => fail ConfigError { message: "Invalid Redis URL '${cfg.url}'" },
+    }
+    let tmo: u64 = std.num.max<u64>(cfg.timeout_ms, 10u64)
+    rcfg.protocol = redis.Protocol.Resp2
+    rcfg.connect_timeout_ms = tmo
+    rcfg.read_timeout_ms = tmo
+    rcfg.write_timeout_ms = tmo
+
+    let json_headers: Vec<(str, str)> = Vec.new()
+    let i: u64 = 0u64
+    while i < cfg.json_headers.len() {
+        let (f, h) = cfg.json_headers[i].clone()
+        json_headers.push((f, to_ascii_lower(h)))
+        i += 1u64
+    }
+
+    CompiledRedisAuth {
+        url: cfg.url.clone(),
+        redis_cfg: rcfg,
+        key_template: cfg.key_template.clone(),
+        key_segments: compile_key_template(cfg.key_template.clone()),
+        timeout_ms: tmo,
+        json_headers,
+        cache_header_value: cfg.cache_header_value.clone(),
+        write_through: cfg.write_through,
+        write_ttl_secs: std.num.max<u64>(cfg.write_ttl_secs, 1u64),
+        invalidation_channel: cfg.invalidation_channel.clone(),
+        token_header: to_ascii_lower(cfg.token_header.clone()),
+        hits: std.sync.Atomic.new<u64>(0u64),
+        misses: std.sync.Atomic.new<u64>(0u64),
+        errors: std.sync.Atomic.new<u64>(0u64),
+        invalidations: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+priv fn extract_bearer_or_raw(headers: Vec<HeaderPair>, header_name: str) -> Option<str> {
+    let .Some(raw0) = headers_get(headers, header_name) else { return Option.None }
+    let raw: str = trim_ascii(raw0)
+    if raw.len() == 0u64 { return Option.None }
+    if raw.len() > 7u64 && starts_with_ci(raw.clone(), "bearer ") {
+        let tok: str = trim_ascii(raw[7u64..raw.len()].clone())
+        if tok.len() > 0u64 { Option.Some(tok) } else { Option.None }
+    } else {
+        Option.Some(raw)
+    }
+}
+
+pub fn compile_key_template(template: str) -> Vec<KeySegment> {
+    let segs: Vec<KeySegment> = Vec.new()
+    let pos: u64 = 0u64
+    let n: u64 = template.len()
+    while pos < n {
+        if find_byte_from(template.clone(), 123u8, pos) is .Some(start) {
+            if start > pos {
+                segs.push(KeySegment.Literal { text: template[pos..start].clone() })
+            }
+            let after: u64 = start + 1u64
+            let .Some(end) = find_byte_from(template.clone(), 125u8, after) else {
+                segs.push(KeySegment.Literal { text: template[start..n].clone() })
+                return segs
+            }
+            let expr: str = template[after..end]
+            if expr == "token_sha256" {
+                segs.push(KeySegment.TokenSha256)
+            } else if expr == "token_blake3" {
+                segs.push(KeySegment.TokenBlake3)
+            } else if strip_prefix_str(expr.clone(), "header:") is .Some(hn) {
+                segs.push(KeySegment.Header { name: to_ascii_lower(hn) })
+            } else if strip_prefix_str(expr.clone(), "jwt:") is .Some(cl) {
+                segs.push(KeySegment.JwtClaim { claim: cl })
+            } else {
+                segs.push(KeySegment.Literal { text: "{$expr}" })
+            }
+            pos = end + 1u64
+        } else {
+            segs.push(KeySegment.Literal { text: template[pos..n].clone() })
+            break
+        }
+    }
+    segs
+}
+
+pub fn redis_render_key(
+    r: CompiledRedisAuth,
+    req_headers: Vec<HeaderPair>,
+    jwt_claims: Option<std.json.Value>,
+) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.key_template.len() + 64u64)
+    let i: u64 = 0u64
+    while i < r.key_segments.len() {
+        match r.key_segments[i].clone() {
+            KeySegment.Literal { text } => out.push_str(text),
+            KeySegment.TokenSha256 => {
+                let .Some(tok) = extract_bearer_or_raw(req_headers.clone(), r.token_header.clone()) else {
+                    return Option.None
+                }
+                let tb: Vec<u8> = std.bytes.of_str(tok)
+                let d: [u8; 32] = std.crypto.sha256(tb.view_of())
+                out.push_str(hex_encode_lower(d[0u64..32u64]))
+            },
+            KeySegment.TokenBlake3 => {
+                let .Some(tok) = extract_bearer_or_raw(req_headers.clone(), r.token_header.clone()) else {
+                    return Option.None
+                }
+                let tb: Vec<u8> = std.bytes.of_str(tok)
+                let d: [u8; 32] = std.hash.blake3(tb.view_of())
+                out.push_str(hex_encode_lower(d[0u64..32u64]))
+            },
+            KeySegment.Header { name } => {
+                if headers_get(req_headers.clone(), name) is .Some(val) {
+                    out.push_str(trim_ascii(val))
+                }
+            },
+            KeySegment.JwtClaim { claim } => {
+                let .Some(claims) = jwt_claims.clone() else { return Option.None }
+                let .Some(val) = lookup_json_path(claims, claim) else { return Option.None }
+                let .Some(s) = json_value_to_header_string(val) else { return Option.None }
+                out.push_str(s)
+            },
+        }
+        i += 1u64
+    }
+    Option.Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn redis_lookup(
+    r: CompiledRedisAuth,
+    req_headers: Vec<HeaderPair>,
+    jwt_claims: Option<std.json.Value>,
+) -> RedisLookupResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(key) = redis_render_key(r, req_headers, jwt_claims) else {
+        let _ = r.misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        return RedisLookupResult.Miss
+    }
+
+    let client: redis.Client = try {
+        redis.Client.connect(r.redis_cfg.clone())?
+    } catch {
+        _ => {
+            let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            return RedisLookupResult.Error { message: "Redis connect failed" }
+        },
+    }
+    defer client.close()
+
+    let raw_opt: Option<str> = try {
+        client.get_str(key.clone())?
+    } catch {
+        _ => {
+            let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            return RedisLookupResult.Error { message: "Redis GET failed" }
+        },
+    }
+
+    let .Some(payload_str) = raw_opt else {
+        let _ = r.misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        return RedisLookupResult.Miss
+    }
+
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(payload_str)?
+    } catch {
+        _ => {
+            let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            return RedisLookupResult.Miss
+        },
+    }
+
+    let inject_headers: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(r.json_headers.len())
+    let i: u64 = 0u64
+    while i < r.json_headers.len() {
+        let (field, dst_hdr) = r.json_headers[i].clone()
+        if lookup_json_path(parsed.clone(), field) is .Some(val) {
+            if json_value_to_header_string(val) is .Some(s) {
+                if is_valid_header_value(s.clone()) {
+                    inject_headers.push(HeaderPair { name: dst_hdr, value: s })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let _ = r.hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    RedisLookupResult.Hit { hit: RedisAuthHit { inject_headers } }
+}
+
+pub fn redis_write_back(
+    r: CompiledRedisAuth,
+    req_headers: Vec<HeaderPair>,
+    jwt_claims: Option<std.json.Value>,
+    inject_headers: Vec<HeaderPair>,
+    ttl_secs: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !r.write_through { return }
+    let .Some(key) = redis_render_key(r, req_headers, jwt_claims) else { return }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{")
+    let wrote: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.json_headers.len() {
+        let (field, dst_hdr) = r.json_headers[i].clone()
+        if headers_get(inject_headers.clone(), dst_hdr) is .Some(val) {
+            if wrote > 0u64 { out.push_str(",") }
+            out.push_str("\"${json_escape(field)}\":\"${json_escape(val)}\"")
+            wrote += 1u64
+        }
+        i += 1u64
+    }
+    out.push_str("}")
+    if wrote == 0u64 { return }
+
+    let payload: str = std.text.from_utf8_lossy(out.view_of())
+    let eff_ttl: u64 = if ttl_secs > 0u64 && ttl_secs < r.write_ttl_secs { ttl_secs } else { r.write_ttl_secs }
+    let eff_ttl2: u64 = std.num.max<u64>(eff_ttl, 1u64)
+
+    let client_opt: Option<redis.Client> = try {
+        Option.Some(redis.Client.connect(r.redis_cfg.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    if move client_opt is .Some(c) {
+        defer c.close()
+        let _ = try { c.set_ex(key, payload, eff_ttl2)?; () } catch { _ => () }
+    }
+}
+
+/// Extracts message payload from a Redis Pub/Sub push frame `["message", channel, payload]`.
+pub fn extract_pubsub_payload(items: Vec<redis.Value>) -> Option<str> {
+    if items.len() < 3u64 { return Option.None }
+    let is_msg: bool = match items[0u64].clone() {
+        redis.Value.Bulk(bytes) => eq_ci(std.text.from_utf8_lossy(bytes.view_of()), "message"),
+        redis.Value.SimpleString(text) => eq_ci(text, "message"),
+        _ => false,
+    }
+    if !is_msg { return Option.None }
+    match items[2u64].clone() {
+        redis.Value.Bulk(bytes) => Option.Some(std.text.from_utf8_lossy(bytes.view_of())),
+        redis.Value.SimpleString(text) => Option.Some(text),
+        _ => Option.None,
+    }
+}
