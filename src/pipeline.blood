@@ -1,0 +1,1566 @@
+namespace oxide_gateway
+
+// What happens to one request between the client socket and OxidePHP. An exchange is a client
+// request, an auth subrequest made for one, or a background cache refresh.
+
+pub const EX_FREE: u8 = 0u8
+pub const EX_READING: u8 = 1u8
+pub const EX_AUTH: u8 = 2u8
+pub const EX_AUTH_WAIT: u8 = 3u8
+pub const EX_CACHE_WAIT: u8 = 4u8
+pub const EX_UPSTREAM: u8 = 5u8
+pub const EX_SENDING: u8 = 6u8
+
+const K_CLIENT: u8 = 0u8
+const K_AUTH: u8 = 1u8
+const K_REFRESH: u8 = 2u8
+
+const NO_IDX: u64 = 0xffff_ffff_ffff_ffffu64
+const AUTH_BODY_MAX: u64 = 262_144u64
+const COMPRESS_COLLECT_MAX: u64 = 1_048_576u64
+const UP_HEAD_MAX: u64 = 65_536u64
+
+pub struct Ex {
+    pub gen: u32,
+    pub state: u8,
+    pub kind: u8,
+    pub down: u32,
+    pub down_gen: u32,
+    pub stream: u32,
+    pub parent: u32,
+    pub parent_gen: u32,
+    pub child: u32,
+    pub snap: u64,
+    pub route: u64,
+    pub cluster: u64,
+    pub method: str,
+    pub path: str,
+    pub query: Option<str>,
+    pub target: str,
+    pub is_head: bool,
+    pub safe: bool,
+    pub http10: bool,
+    pub keep: bool,
+    pub hb: HeaderBlock,
+    pub pairs: Vec<HeaderPair>,
+    pub body: std.bytes.Bytes,
+    pub peer_s: str,
+    pub client_ip: str,
+    pub trusted: bool,
+    pub tls: bool,
+    pub req_id: str,
+    pub started_ns: u64,
+    pub timeout_ms: u64,
+    pub deadline_ms: u64,
+    pub hedge_at_ms: u64,
+    pub up_a: u32,
+    pub up_b: u32,
+    pub excluded: Vec<u64>,
+    pub attempts: u64,
+    pub fresh_conn: bool,
+    pub auth_key: str,
+    pub auth_lead: bool,
+    pub auth_epoch: u64,
+    pub auth: Option<AuthOutcome>,
+    pub jwt: Option<JwtVerified>,
+    pub jwks_tried: bool,
+    pub rl_left: Option<u32>,
+    pub enc: ClientEncoding,
+    pub cache_key: str,
+    pub cache_lead: bool,
+    pub cache_epoch: u64,
+    pub stale: Option<CachedResponse>,
+    pub status: u16,
+    pub rh: HeaderBlock,
+    pub collect: bool,
+    pub collect_max: u64,
+    pub rbody: std.bytes.Bytes,
+    pub head_sent: bool,
+    pub chunked_out: bool,
+    pub counted: bool,
+}
+
+priv fn new_ex() -> Ex {
+    Ex {
+        gen: 1u32, state: EX_FREE, kind: K_CLIENT, down: NONE, down_gen: 0u32, stream: 0u32,
+        parent: NONE, parent_gen: 0u32, child: NONE, snap: 0u64, route: NO_IDX, cluster: NO_IDX,
+        method: "", path: "", query: Option.None, target: "", is_head: false, safe: false, http10: false, keep: true,
+        hb: HeaderBlock.new(), pairs: Vec.new<HeaderPair>(), body: std.bytes.Bytes.new(),
+        peer_s: "", client_ip: "", trusted: false, tls: false, req_id: "", started_ns: 0u64, timeout_ms: 0u64,
+        deadline_ms: 0u64, hedge_at_ms: 0u64, up_a: NONE, up_b: NONE, excluded: Vec.new<u64>(), attempts: 0u64,
+        fresh_conn: false, auth_key: "", auth_lead: false, auth_epoch: 0u64, auth: Option.None, jwt: Option.None,
+        jwks_tried: false, rl_left: Option.None, enc: ClientEncoding.Identity, cache_key: "", cache_lead: false,
+        cache_epoch: 0u64, stale: Option.None, status: 0u16, rh: HeaderBlock.new(), collect: false, collect_max: 0u64,
+        rbody: std.bytes.Bytes.new(), head_sent: false, chunked_out: false, counted: false,
+    }
+}
+
+pub fn ex_alloc(mut sh: Shard) -> u32 {
+    let ei: u32 = if sh.ex_free.len() > 0u64 { sh.ex_free.pop() ?? 0u32 } else {
+        sh.exs.push(new_ex())
+        (sh.exs.len() - 1u64).to_u32()
+    }
+    let e: u64 = ei.to_u64()
+    sh.exs[e].state = EX_READING
+    sh.exs[e].kind = K_CLIENT
+    sh.exs[e].snap = sh.cur_slot
+    let slot: u64 = sh.cur_slot
+    sh.snap_refs[slot] += 1u64
+    sh.exs[e].started_ns = sh.now_ns
+    ei
+}
+
+/// Frees the slot. Connections and flights must already be settled.
+pub fn ex_discard(mut sh: Shard, ei: u32) {
+    let e: u64 = ei.to_u64()
+    if sh.exs[e].state == EX_FREE { return }
+    let slot: u64 = sh.exs[e].snap
+    sh.snap_refs[slot] -= 1u64
+    sh.exs[e].gen = if sh.exs[e].gen >= 0xffff_fff0u32 { 1u32 } else { sh.exs[e].gen + 1u32 }
+    sh.exs[e].state = EX_FREE
+    sh.exs[e].down = NONE
+    sh.exs[e].stream = 0u32
+    sh.exs[e].parent = NONE
+    sh.exs[e].child = NONE
+    sh.exs[e].route = NO_IDX
+    sh.exs[e].cluster = NO_IDX
+    sh.exs[e].query = Option.None
+    sh.exs[e].hb.clear()
+    sh.exs[e].pairs.clear()
+    recycle(mut sh.exs[e].body)
+    sh.exs[e].deadline_ms = 0u64
+    sh.exs[e].hedge_at_ms = 0u64
+    sh.exs[e].up_a = NONE
+    sh.exs[e].up_b = NONE
+    sh.exs[e].excluded.clear()
+    sh.exs[e].attempts = 0u64
+    sh.exs[e].fresh_conn = false
+    sh.exs[e].auth_lead = false
+    sh.exs[e].auth = Option.None
+    sh.exs[e].jwt = Option.None
+    sh.exs[e].jwks_tried = false
+    sh.exs[e].rl_left = Option.None
+    sh.exs[e].enc = ClientEncoding.Identity
+    sh.exs[e].cache_key = ""
+    sh.exs[e].cache_lead = false
+    sh.exs[e].stale = Option.None
+    sh.exs[e].status = 0u16
+    sh.exs[e].rh.clear()
+    sh.exs[e].collect = false
+    recycle(mut sh.exs[e].rbody)
+    sh.exs[e].head_sent = false
+    sh.exs[e].chunked_out = false
+    sh.exs[e].counted = false
+    sh.ex_free.push(ei)
+}
+
+priv fn ref_of(sh: Shard, ei: u32) -> WaitRef { WaitRef { shard: sh.id, ex: ei, gen: sh.exs[ei.to_u64()].gen } }
+
+priv fn ex_deadline(mut sh: Shard, e: u64, at_ms: u64) {
+    sh.exs[e].deadline_ms = at_ms
+    note_due(mut sh, at_ms)
+}
+
+// =========================================================================
+// Request intake
+// =========================================================================
+
+/// `.` and `..` segments, plain or percent-encoded. PHP's side may resolve them, so a path that
+/// matched a public route here could name a protected one there.
+pub fn has_dot_segment(path: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = path.len()
+    while i < n {
+        if path.byte(i) != 47u8 { i += 1u64; continue }
+        let j: u64 = i + 1u64
+        let dots: u64 = 0u64
+        while j < n {
+            if path.byte(j) == 46u8 {
+                dots += 1u64
+                j += 1u64
+            } else if j + 2u64 < n && path.byte(j) == 37u8 && path.byte(j + 1u64) == 50u8 && (path.byte(j + 2u64) | 32u8) == 101u8 {
+                dots += 1u64
+                j += 3u64
+            } else {
+                break
+            }
+        }
+        let ends: bool = j >= n || path.byte(j) == 47u8 || (j + 2u64 < n && path.byte(j) == 37u8 && path.byte(j + 1u64) == 50u8 && (path.byte(j + 2u64) | 32u8) == 102u8)
+        if ends && (dots == 1u64 || dots == 2u64) { return true }
+        i = std.num.max<u64>(j, i + 1u64)
+    }
+    false
+}
+
+priv fn set_target(mut x: Ex, raw: str) -> u16 {
+    let t: str = raw.clone()
+    if !t.starts_with("/") && t != "*" {
+        // Absolute form: only when it names the same host as `Host`, which routing and PHP rely on.
+        let .Some(at) = find_str_from(t, "://", 0u64) else { return 400u16 }
+        let slash: u64 = find_byte_from(t, 47u8, at + 3u64) ?? t.len()
+        if !eq_ci(t[(at + 3u64)..slash], x.hb.get(HDR_HOST) ?? "") { return 400u16 }
+        t = if slash == t.len() { "/" } else { t[slash..t.len()].clone() }
+    }
+    if find_byte_from(t, 35u8, 0u64) is .Some(_) { return 400u16 }
+    match find_byte_from(t, 63u8, 0u64) {
+        .Some(q) => {
+            x.path = t[0u64..q].clone()
+            x.query = Option.Some(t[(q + 1u64)..t.len()].clone())
+        },
+        .None => { x.path = t; x.query = Option.None },
+    }
+    if has_dot_segment(x.path) { 400u16 } else { 0u16 }
+}
+
+priv fn attach(mut sh: Shard, e: u64, d: u64, stream: u32) {
+    sh.exs[e].down = d.to_u32()
+    sh.exs[e].down_gen = sh.downs[d].gen
+    sh.exs[e].stream = stream
+    sh.exs[e].tls = sh.downs[d].tls
+    sh.exs[e].peer_s = sh.downs[d].peer_s.clone()
+}
+
+/// Copies a parsed HTTP/1.1 head out of the read buffer. Returns 0, or the status to refuse with.
+pub fn ex_from_h1(mut sh: Shard, ei: u32, d: u64, head: http.RequestHead) -> u16 {
+    let e: u64 = ei.to_u64()
+    attach(mut sh, e, d, 0u32)
+    sh.exs[e].method = http.method_name(head.method)
+    sh.exs[e].http10 = head.minor == 0u8
+    sh.exs[e].keep = head.keep_alive
+    let from: u64 = head.headers.off.to_u64()
+    if !sh.exs[e].hb.parse_lines(sh.downs[d].rx.view_range(from, from + head.headers.len.to_u64())) { return 400u16 }
+    if head.content_length > sh.lim.max_body { return 413u16 }
+    let target: str = http.target(sh.downs[d].rx.view_of(), head)
+    set_target(mut sh.exs[e], target)
+}
+
+pub fn ex_from_h2(mut sh: Shard, ei: u32, d: u64, stream: u32, move msg: http.H2Message) -> u16 {
+    let e: u64 = ei.to_u64()
+    attach(mut sh, e, d, stream)
+    sh.exs[e].http10 = false
+    sh.exs[e].keep = true
+    let target: str = "/"
+    let method: str = "GET"
+    let cookie: std.bytes.Bytes = std.bytes.Bytes.new()
+    let http.H2Message { headers, body, .. } = move msg
+    for f in headers {
+        let name: [u8] = f.name.view_of()
+        if name.len() > 0u64 && name[0u64] == 58u8 {
+            if std.bytes.eq(name, ":method") { method = std.text.from_utf8_lossy(f.value.view_of()) }
+            else if std.bytes.eq(name, ":path") { target = std.text.from_utf8_lossy(f.value.view_of()) }
+            else if std.bytes.eq(name, ":authority") { sh.exs[e].hb.push(HDR_HOST, f.value.view_of()) }
+        } else if std.bytes.eq(name, HDR_COOKIE) {
+            // HTTP/2 may split cookies into crumbs; HTTP/1.1 needs one line (RFC 9113 §8.2.3).
+            if cookie.len() > 0u64 { cookie.push_str("; ") }
+            cookie.push_bytes(f.value.view_of())
+        } else if !(std.bytes.eq(name, HDR_HOST) && sh.exs[e].hb.has(HDR_HOST)) {
+            sh.exs[e].hb.push(name, f.value.view_of())
+        }
+    }
+    if cookie.len() > 0u64 { sh.exs[e].hb.push(HDR_COOKIE, cookie.view_of()) }
+    sh.exs[e].method = method
+    sh.exs[e].body = std.bytes.Bytes.from_vec(move body)
+    if sh.exs[e].hb.spans.len() > 88u64 || sh.exs[e].hb.raw.len() > 24_576u64 { return 431u16 }
+    set_target(mut sh.exs[e], target)
+}
+
+priv fn request_id_of(x: Ex, header: str, seed: u64, seq: u64) -> str {
+    if x.hb.find(header) is .Some(i) {
+        let v: [u8] = x.hb.value(i)
+        let ok: bool = v.len() > 0u64 && v.len() <= 128u64
+        for b in v {
+            let alnum: bool = (b >= 48u8 && b <= 57u8) || ((b | 32u8) >= 97u8 && (b | 32u8) <= 122u8)
+            // The exact set OxidePHP accepts: anything else it would replace, splitting the trace.
+            if !alnum && b != 46u8 && b != 95u8 && b != 45u8 { ok = false }
+        }
+        if ok { return std.text.from_utf8_lossy(v) }
+    }
+    fast_request_id(seed, seq)
+}
+
+/// Starts a request whose body has arrived.
+pub fn ex_begin(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let seq: u64 = st.req_seq.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    sh.exs[e].state = EX_AUTH
+    sh.exs[e].req_id = request_id_of(sh.exs[e], snap.request_id_header, st.boot_seed, seq)
+    sh.exs[e].is_head = sh.exs[e].method == "HEAD"
+    let get: bool = sh.exs[e].is_head || sh.exs[e].method == "GET"
+    sh.exs[e].safe = (get || sh.exs[e].method == "OPTIONS") && sh.exs[e].body.len() == 0u64
+
+    if sh.admin {
+        let body: std.bytes.Bytes = std.mem.replace(mut sh.exs[e].body, std.bytes.Bytes.new())
+        let req: InboundRequest = InboundRequest {
+            method: sh.exs[e].method.clone(), path: sh.exs[e].path.clone(), query: sh.exs[e].query.clone(),
+            headers: sh.exs[e].hb.to_pairs(), body: body.into_vec(),
+        }
+        respond(mut sh, st, snap, ei, handle_admin_request(st, req), false)
+        return
+    }
+
+    sharded_inc(st.counters.total_requests, sh.id.to_u64())
+    let _ = st.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    sh.exs[e].counted = true
+
+    let cfg_health: bool = snap.config.server.expose_healthz
+    if get && cfg_health && (sh.exs[e].path == "/healthz" || sh.exs[e].path == "/up") {
+        sharded_inc(st.counters.healthz_hits, sh.id.to_u64())
+        respond(mut sh, st, snap, ei, build_healthz_response(st, snap, false, sh.exs[e].req_id.clone()), false)
+        return
+    }
+    if get && snap.config.server.expose_stats_on_main && sh.exs[e].path == "/_oxide/stats" {
+        let body: str = build_stats_json(st, snap)
+        respond(mut sh, st, snap, ei, GatewayResponse { status: 200u16, headers: [HeaderPair { name: HDR_CONTENT_TYPE, value: "application/json" }], body: std.bytes.of_str(body) }, false)
+        return
+    }
+
+    let peer: u32 = sh.downs[sh.exs[e].down.to_u64()].peer
+    sh.exs[e].trusted = if snap.trusted_nets.len() > 0u64 { ipv4_in_nets(peer, snap.trusted_nets) } else { snap.config.server.trust_forwarded_headers }
+    sh.exs[e].client_ip = if sh.exs[e].trusted {
+        client_ip_from_xff(sh.exs[e].peer_s, sh.exs[e].hb.get(HDR_X_FORWARDED_FOR), snap.trusted_nets)
+    } else {
+        sh.exs[e].peer_s.clone()
+    }
+
+    let found: Option<u64> = router_match(snap.router, sh.exs[e].method, sh.exs[e].path)
+    let preflight: bool = sh.exs[e].method == "OPTIONS" && sh.exs[e].hb.has(HDR_ACCESS_CONTROL_REQUEST_METHOD)
+    if found is .Some(r) { sh.exs[e].route = r }
+    if preflight {
+        let cors: Option<CompiledCors> = if found is .Some(r) { snap.router.routes[r].cors.clone() } else { snap.global_cors.clone() }
+        if cors is .Some(c) {
+            let pairs: Vec<HeaderPair> = sh.exs[e].hb.to_pairs()
+            if cors_try_handle_preflight(c, sh.exs[e].method, pairs, snap.request_id_header, sh.exs[e].req_id) is .Some(pf) {
+                respond(mut sh, st, snap, ei, GatewayResponse { status: pf.status, headers: pf.headers, body: Vec.new<u8>() }, false)
+                return
+            }
+        }
+    }
+    let .Some(ri) = found else {
+        let _ = st.counters.route_not_found.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        ex_refuse(mut sh, st, snap, ei, 404u16, "route_not_found", "No gateway route matches the requested path")
+        return
+    }
+
+    if snap.router.routes[ri].auth_idx is .Some(_) || snap.router.routes[ri].rate_limiter_idx is .Some(_) || snap.router.routes[ri].edge_cache_idx is .Some(_) {
+        sh.exs[e].pairs = sh.exs[e].hb.to_pairs()
+    }
+    if snap.router.routes[ri].auth_idx is .Some(a) { auth_begin(mut sh, st, snap, ei, a) } else { after_auth(mut sh, st, snap, ei) }
+}
+
+// =========================================================================
+// Authentication
+// =========================================================================
+
+priv fn post_all(st: GatewayState, waiters: Vec<WaitRef>, stored: bool, retry: bool) {
+    for w in waiters {
+        hub_post(st.hub, Mail { to: w, kind: if stored { MailKind.Stored } else if retry { MailKind.Retry } else { MailKind.Alone } })
+    }
+}
+
+priv fn auth_flight_end(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, e: u64, stored: bool, retry: bool) {
+    if !sh.exs[e].auth_lead { return }
+    sh.exs[e].auth_lead = false
+    if snap.router.routes[sh.exs[e].route].auth_idx is .Some(a) {
+        let ws: Vec<WaitRef> = std.sync.Shared.with<CompiledAuthPolicy, Vec<WaitRef>>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> Vec<WaitRef> { auth_finish(p, sh.exs[e].auth_key) })
+        post_all(st, ws, stored, retry)
+    }
+}
+
+priv fn auth_begin(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, a: u64) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let cached: bool = std.sync.Shared.with<CompiledAuthPolicy, bool>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> bool {
+        sharded_inc(p.total_checks, sh.id.to_u64())
+        if p.cache_enabled { sh.exs[e].auth_key = auth_compute_cache_key_hex(p, sh.exs[e].pairs, compute_target_path_and_query(sh.exs[e].path, sh.exs[e].query, Option.None)) }
+        p.cache_enabled
+    })
+    if cached { auth_compete(mut sh, st, snap, ei, a, false) } else { auth_run(mut sh, st, snap, ei, a) }
+}
+
+/// Uses the cached decision, or takes the lead for its key, or waits for whoever has it.
+priv fn auth_compete(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, a: u64, waited: bool) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let me: WaitRef = ref_of(sh, ei)
+    let now: u64 = sh.now_ns
+    // 0 = hit, 1 = lead, 2 = wait
+    let next: u8 = std.sync.Shared.with<CompiledAuthPolicy, u8>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> u8 {
+        let hit: Option<VerifiedAuthContext> = auth_cache_get(p, sh.exs[e].auth_key, now)
+        if hit is .None {
+            if !auth_claim(p, sh.exs[e].auth_key, me) {
+                sh.exs[e].timeout_ms = p.timeout_ms
+                return 2u8
+            }
+            sh.exs[e].auth_lead = true
+            sh.exs[e].auth_epoch = p.epoch.load(std.sync.Ordering.Acquire)
+            hit = auth_cache_get(p, sh.exs[e].auth_key, now)
+        }
+        if hit is .Some(ctx) {
+            if waited { let _ = p.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed) } else { sharded_inc(p.cache_hits, sh.id.to_u64()) }
+            sh.exs[e].auth = Option.Some(build_auth_outcome(p, ctx, true))
+            return 0u8
+        }
+        1u8
+    })
+    if next == 0u8 {
+        auth_flight_end(mut sh, st, snap, e, true, false)
+        after_auth(mut sh, st, snap, ei)
+    } else if next == 1u8 {
+        auth_run(mut sh, st, snap, ei, a)
+    } else {
+        sh.exs[e].state = EX_AUTH_WAIT
+        let at: u64 = sh.now_ms + sh.exs[e].timeout_ms
+        ex_deadline(mut sh, e, at)
+    }
+}
+
+priv fn auth_run(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, a: u64) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    sh.exs[e].state = EX_AUTH
+    sh.exs[e].deadline_ms = 0u64
+    let jwt: Option<JwtVerified> = Option.None
+    let step: AuthStep = std.sync.Shared.with<CompiledAuthPolicy, AuthStep>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> AuthStep {
+        auth_tier_jwt(p, sh.exs[e].pairs, mut jwt)
+    })
+    sh.exs[e].jwt = move jwt
+    auth_next(mut sh, st, snap, ei, a, step)
+}
+
+priv fn auth_next(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, a: u64, step: AuthStep) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let claims: Option<std.json.Value> = if sh.exs[e].jwt is .Some(v) { Option.Some(v.claims.clone()) } else { Option.None }
+    match step {
+        AuthStep.Allow { ctx, cacheable } => {
+            let stored: bool = std.sync.Shared.with<CompiledAuthPolicy, bool>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> bool {
+                sh.exs[e].auth = Option.Some(build_auth_outcome(p, ctx, false))
+                if !cacheable || !p.cache_enabled || !sh.exs[e].auth_lead { return false }
+                if p.epoch.load(std.sync.Ordering.Acquire) != sh.exs[e].auth_epoch { return false }
+                auth_cache_put(p, sh.exs[e].auth_key, ctx, monotonic_ns())
+                true
+            })
+            auth_flight_end(mut sh, st, snap, e, stored, false)
+            after_auth(mut sh, st, snap, ei)
+        },
+        AuthStep.Deny { denied } => {
+            std.sync.Shared.with<CompiledAuthPolicy, ()>(snap.auth_policies[a], |p: CompiledAuthPolicy| { let _ = p.denied.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+            auth_flight_end(mut sh, st, snap, e, false, false)
+            let headers: Vec<HeaderPair> = [HeaderPair { name: HDR_CONTENT_TYPE, value: denied.content_type.clone() ?? "application/json" }]
+            respond(mut sh, st, snap, ei, GatewayResponse { status: denied.status, headers, body: denied.body.clone() }, false)
+        },
+        AuthStep.Error { message } => {
+            std.sync.Shared.with<CompiledAuthPolicy, ()>(snap.auth_policies[a], |p: CompiledAuthPolicy| { let _ = p.errors.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+            auth_flight_end(mut sh, st, snap, e, false, false)
+            let _ = st.counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            log_warn(st.log_json, "Auth verification failed on route '${snap.router.routes[sh.exs[e].route].name}': $message")
+            ex_refuse(mut sh, st, snap, ei, 502u16, "auth_upstream_error", "Authentication service unavailable")
+        },
+        AuthStep.NeedJwks => {
+            if sh.exs[e].jwks_tried {
+                auth_next(mut sh, st, snap, ei, a, AuthStep.Error { message: "JWKS could not be fetched" })
+                return
+            }
+            sh.exs[e].jwks_tried = true
+            let job: JobReq = JobReq { policy: a, reply: ref_of(sh, ei), snap_slot: sh.exs[e].snap, kind: JobKind.JwksRefresh }
+            sh.jobs.push(job)
+        },
+        AuthStep.NeedRedis => {
+            let job: JobReq = JobReq {
+                policy: a, reply: ref_of(sh, ei), snap_slot: sh.exs[e].snap,
+                kind: JobKind.RedisGet { headers: sh.exs[e].pairs.clone(), claims },
+            }
+            sh.jobs.push(job)
+        },
+        AuthStep.NeedUpstream => auth_subrequest(mut sh, st, snap, ei, a),
+    }
+}
+
+priv fn auth_subrequest(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, a: u64) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let ci: u32 = ex_alloc(mut sh)
+    let c: u64 = ci.to_u64()
+    // The child must live under its parent's snapshot, not the newest one.
+    let cur: u64 = sh.exs[c].snap
+    let own: u64 = sh.exs[e].snap
+    sh.snap_refs[cur] -= 1u64
+    sh.snap_refs[own] += 1u64
+    sh.exs[c].snap = own
+    sh.exs[c].kind = K_AUTH
+    sh.exs[c].parent = ei
+    sh.exs[c].parent_gen = sh.exs[e].gen
+    sh.exs[c].req_id = sh.exs[e].req_id.clone()
+    sh.exs[c].is_head = false
+    sh.exs[c].safe = true
+    sh.exs[e].child = ci
+    let uri: str = compute_target_path_and_query(sh.exs[e].path, sh.exs[e].query, Option.None)
+    std.sync.Shared.with<CompiledAuthPolicy, ()>(snap.auth_policies[a], |p: CompiledAuthPolicy| {
+        let _ = p.upstream_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        sh.exs[c].cluster = p.upstream_idx ?? 0u64
+        sh.exs[c].method = p.method.clone()
+        sh.exs[c].is_head = p.method == "HEAD"
+        sh.exs[c].target = p.path.clone() ?? "/"
+        sh.exs[c].timeout_ms = p.timeout_ms
+        let lines: Vec<HeaderPair> = auth_subrequest_headers(p, sh.exs[e].pairs, uri)
+        for h in lines { sh.exs[c].hb.push(std.bytes.of_str(h.name).view_of(), std.bytes.of_str(h.value).view_of()) }
+    })
+    sh.exs[c].collect = true
+    sh.exs[c].collect_max = AUTH_BODY_MAX
+    dispatch(mut sh, st, snap, ci)
+}
+
+/// Hands the auth service's answer (or its failure) to the request that asked.
+priv fn auth_answer(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ci: u32, failed: Option<str>) needs { ShardSvc } {
+    let c: u64 = ci.to_u64()
+    let ei: u32 = sh.exs[c].parent
+    let e: u64 = ei.to_u64()
+    let ok: bool = sh.exs[e].gen == sh.exs[c].parent_gen && sh.exs[e].state == EX_AUTH
+    let status: u16 = sh.exs[c].status
+    let headers: Vec<HeaderPair> = sh.exs[c].rh.to_pairs()
+    let body: std.bytes.Bytes = std.mem.replace(mut sh.exs[c].rbody, std.bytes.Bytes.new())
+    ex_discard(mut sh, ci)
+    if !ok { return }
+    sh.exs[e].child = NONE
+    let .Some(a) = snap.router.routes[sh.exs[e].route].auth_idx else { return }
+    let step: AuthStep = if failed is .Some(m) { AuthStep.Error { message: m.clone() } } else {
+        std.sync.Shared.with<CompiledAuthPolicy, AuthStep>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> AuthStep {
+            auth_tier_upstream(p, sh.exs[e].jwt, status, headers, body.view_of(), st.log_json)
+        })
+    }
+    if step is AuthStep.Allow { ctx, cacheable } {
+        let write: bool = cacheable && std.sync.Shared.with<CompiledAuthPolicy, bool>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> bool {
+            if p.redis is .Some(rs) { std.sync.Shared.with<CompiledRedisAuth, bool>(rs, |r: CompiledRedisAuth| -> bool { r.write_through }) } else { false }
+        })
+        if write {
+            let claims: Option<std.json.Value> = if sh.exs[e].jwt is .Some(v) { Option.Some(v.claims.clone()) } else { Option.None }
+            let job: JobReq = JobReq {
+                policy: a, reply: ref_of(sh, ei), snap_slot: sh.exs[e].snap,
+                kind: JobKind.RedisPut { headers: sh.exs[e].pairs.clone(), claims, inject: ctx.inject_headers.clone(), ttl_secs: ctx.ttl_secs },
+            }
+            sh.jobs.push(job)
+        }
+    }
+    auth_next(mut sh, st, snap, ei, a, step)
+}
+
+// =========================================================================
+// Rate limit and edge cache
+// =========================================================================
+
+priv fn inject_of(x: Ex) -> Vec<HeaderPair> {
+    if x.auth is .Some(o) { o.inject_headers.clone() } else { Vec.new<HeaderPair>() }
+}
+
+/// The client left while this exchange was waiting: start nothing new, the loop cleans it up.
+priv fn orphaned(sh: Shard, e: u64) -> bool { sh.exs[e].kind == K_CLIENT && sh.exs[e].down == NONE }
+
+priv fn after_auth(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    if orphaned(sh, e) { return }
+    let r: u64 = sh.exs[e].route
+    if snap.router.routes[r].rate_limiter_idx is .Some(l) {
+        if snap.rate_limiters[l] is .Some(shared) {
+            let inject: Vec<HeaderPair> = inject_of(sh.exs[e])
+            let dec: RateLimitDecision = std.sync.Shared.with<RouteRateLimiter, RateLimitDecision>(shared, |rl: RouteRateLimiter| -> RateLimitDecision {
+                rate_limiter_check(rl, sh.exs[e].client_ip, sh.exs[e].pairs, inject, snap.router.routes[r].add_request_headers, sh.now_ns)
+            })
+            if !dec.allowed {
+                let _ = st.counters.rate_limited.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let resp: GatewayResponse = json_error_response(429u16, "rate_limit_exceeded", "Too many requests", snap.request_id_header, sh.exs[e].req_id)
+                headers_set(mut resp.headers, HDR_RETRY_AFTER, "${dec.retry_after_secs}")
+                headers_set(mut resp.headers, HDR_X_RATELIMIT_REMAINING, "0")
+                respond(mut sh, st, snap, ei, resp, false)
+                return
+            }
+            sh.exs[e].rl_left = Option.Some(dec.remaining)
+        }
+    }
+    if snap.router.routes[r].compress || snap.router.routes[r].edge_cache_idx is .Some(_) {
+        sh.exs[e].enc = negotiate_encoding(sh.exs[e].hb.get(HDR_ACCEPT_ENCODING))
+    }
+    if snap.router.routes[r].edge_cache_idx is .Some(c) {
+        if snap.edge_caches[c] is .Some(shared) {
+            let inject: Vec<HeaderPair> = inject_of(sh.exs[e])
+            let usable: bool = sh.exs[e].body.len() == 0u64 && std.sync.Shared.with<RouteEdgeCache, bool>(shared, |ec: RouteEdgeCache| -> bool {
+                if !edge_cache_is_request_eligible(ec, sh.exs[e].method, sh.exs[e].pairs) { return false }
+                let pq: str = compute_target_path_and_query(sh.exs[e].path, sh.exs[e].query, Option.None)
+                sh.exs[e].cache_key = edge_cache_compute_key(ec, sh.exs[e].hb.get(HDR_HOST), pq, sh.exs[e].pairs, inject, snap.router.routes[r].add_request_headers)
+                true
+            })
+            if usable { cache_compete(mut sh, st, snap, ei, c, false); return }
+        }
+    }
+    proxy(mut sh, st, snap, ei)
+}
+
+priv fn respond_cached(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, entry: CachedResponse, mark: str) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let r: UpstreamResponse = build_cached_http_response(entry, sh.exs[e].enc, sh.exs[e].hb.get(HDR_IF_NONE_MATCH), false, snap.request_id_header, sh.exs[e].req_id, mark)
+    respond(mut sh, st, snap, ei, GatewayResponse { status: r.status, headers: r.headers, body: r.body }, true)
+}
+
+priv fn cache_compete(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, c: u64, waited: bool) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let .Some(shared) = snap.edge_caches[c] else { proxy(mut sh, st, snap, ei); return }
+    let me: WaitRef = ref_of(sh, ei)
+    let mark: str = if waited { "COALESCED" } else { "HIT" }
+    let refresh: bool = false
+    let wait: bool = false
+    let hit: Option<CachedResponse> = std.sync.Shared.with<RouteEdgeCache, Option<CachedResponse>>(shared, |ec: RouteEdgeCache| -> Option<CachedResponse> {
+        match edge_cache_lookup_fast(ec, sh.exs[e].cache_key, sh.now_ns, sh.id.to_u64()) {
+            EdgeCacheLookup.Fresh { entry } => {
+                if waited { let _ = ec.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                return Option.Some(entry)
+            },
+            EdgeCacheLookup.StaleRevalidate { entry, trigger_refresh } => {
+                refresh = trigger_refresh
+                mark = "STALE"
+                return Option.Some(entry)
+            },
+            EdgeCacheLookup.StaleErrorFallback { entry } => { sh.exs[e].stale = Option.Some(entry) },
+            EdgeCacheLookup.Miss => (),
+        }
+        // A HEAD answer has no body to store, so it neither leads nor makes others wait.
+        if sh.exs[e].is_head { return Option.None }
+        if !edge_cache_claim(ec, sh.exs[e].cache_key, me) { wait = true; return Option.None }
+        sh.exs[e].cache_lead = true
+        sh.exs[e].cache_epoch = ec.epoch.load(std.sync.Ordering.Acquire)
+        // The previous leader may have stored between the lookup and the claim.
+        if edge_cache_get_raw(ec, sh.exs[e].cache_key, sh.now_ns) is .Some(entry) {
+            if sh.now_ns <= entry.fresh_until_ns {
+                let _ = ec.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                mark = "COALESCED"
+                return Option.Some(entry)
+            }
+        }
+        let _ = ec.misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        Option.None
+    })
+    if hit is .Some(entry) {
+        cache_flight_end(mut sh, st, snap, e, true, false)
+        if refresh { start_refresh(mut sh, st, snap, ei) }
+        respond_cached(mut sh, st, snap, ei, entry, mark)
+    } else if wait {
+        sh.exs[e].state = EX_CACHE_WAIT
+        let at: u64 = sh.now_ms + route_timeout(snap, sh.exs[e].route)
+        ex_deadline(mut sh, e, at)
+    } else {
+        proxy(mut sh, st, snap, ei)
+    }
+}
+
+priv fn cache_flight_end(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, e: u64, stored: bool, retry: bool) {
+    if !sh.exs[e].cache_lead { return }
+    sh.exs[e].cache_lead = false
+    if snap.router.routes[sh.exs[e].route].edge_cache_idx is .Some(c) {
+        if snap.edge_caches[c] is .Some(shared) {
+            let ws: Vec<WaitRef> = std.sync.Shared.with<RouteEdgeCache, Vec<WaitRef>>(shared, |ec: RouteEdgeCache| -> Vec<WaitRef> { edge_cache_finish(ec, sh.exs[e].cache_key) })
+            post_all(st, ws, stored, retry)
+        }
+    }
+}
+
+/// Refreshes a stale entry in the background: the client already has its answer.
+priv fn start_refresh(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let ci: u32 = ex_alloc(mut sh)
+    let c: u64 = ci.to_u64()
+    let cur: u64 = sh.exs[c].snap
+    let own: u64 = sh.exs[e].snap
+    sh.snap_refs[cur] -= 1u64
+    sh.snap_refs[own] += 1u64
+    sh.exs[c].snap = own
+    sh.exs[c].kind = K_REFRESH
+    sh.exs[c].route = sh.exs[e].route
+    sh.exs[c].method = "GET"
+    sh.exs[c].is_head = false
+    sh.exs[c].safe = true
+    sh.exs[c].path = sh.exs[e].path.clone()
+    sh.exs[c].query = sh.exs[e].query.clone()
+    sh.exs[c].hb = sh.exs[e].hb.clone()
+    sh.exs[c].auth = sh.exs[e].auth.clone()
+    sh.exs[c].peer_s = sh.exs[e].peer_s.clone()
+    sh.exs[c].client_ip = sh.exs[e].client_ip.clone()
+    sh.exs[c].trusted = sh.exs[e].trusted
+    sh.exs[c].tls = sh.exs[e].tls
+    sh.exs[c].req_id = sh.exs[e].req_id.clone()
+    sh.exs[c].cache_key = sh.exs[e].cache_key.clone()
+    if cache_of(snap, sh.exs[e].route) is .Some(k) {
+        if snap.edge_caches[k] is .Some(shared) {
+            sh.exs[c].cache_epoch = std.sync.Shared.with<RouteEdgeCache, u64>(shared, |ec: RouteEdgeCache| -> u64 { ec.epoch.load(std.sync.Ordering.Acquire) })
+        }
+    }
+    proxy(mut sh, st, snap, ci)
+}
+
+priv fn cache_of(snap: RuntimeSnapshot, route: u64) -> Option<u64> { snap.router.routes[route].edge_cache_idx }
+
+// =========================================================================
+// Upstream attempts
+// =========================================================================
+
+priv fn route_timeout(snap: RuntimeSnapshot, r: u64) -> u64 {
+    snap.router.routes[r].timeout_ms ?? std.sync.Shared.with<UpstreamCluster, u64>(snap.upstreams[snap.router.routes[r].upstream_idx], |c: UpstreamCluster| -> u64 { c.request_timeout_ms })
+}
+
+priv fn proxy(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let r: u64 = sh.exs[e].route
+    sh.exs[e].cluster = snap.router.routes[r].upstream_idx
+    sh.exs[e].target = compute_target_path_and_query(sh.exs[e].path, sh.exs[e].query, snap.router.routes[r].strip_prefix)
+    sh.exs[e].timeout_ms = route_timeout(snap, r)
+    if sh.exs[e].safe && snap.router.routes[r].hedge_after_ms is .Some(h) {
+        let n: u64 = std.sync.Shared.with<UpstreamCluster, u64>(snap.upstreams[sh.exs[e].cluster], |c: UpstreamCluster| -> u64 { cluster_node_count(c) })
+        if h > 0u64 && n >= 2u64 {
+            let at: u64 = sh.now_ms + h
+            sh.exs[e].hedge_at_ms = at
+            note_due(mut sh, at)
+        }
+    }
+    dispatch(mut sh, st, snap, ei)
+}
+
+priv fn dispatch(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    sh.exs[e].state = EX_UPSTREAM
+    let at: u64 = sh.now_ms + sh.exs[e].timeout_ms
+    ex_deadline(mut sh, e, at)
+    attempt(mut sh, st, snap, ei, false)
+}
+
+priv fn attempt(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, hedge: bool) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    if orphaned(sh, e) { return }
+    let picked: PickOutcome = std.sync.Shared.with<UpstreamCluster, PickOutcome>(snap.upstreams[sh.exs[e].cluster], |cl: UpstreamCluster| -> PickOutcome {
+        cluster_pick_node(cl, sh.exs[e].excluded, sh.now_ms)
+    })
+    match move picked {
+        PickOutcome.Selected { node } => {
+            if hedge { let _ = st.counters.hedged_requests.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+            attempt_on(mut sh, st, snap, ei, move node)
+        },
+        PickOutcome.Overloaded => {
+            if hedge { return }
+            let _ = st.counters.overload_sheds.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            ex_fail(mut sh, st, snap, ei, 503u16, "upstream_overloaded", "Upstream PHP worker pool is currently saturated; retry shortly")
+        },
+        PickOutcome.Unavailable => {
+            if hedge { return }
+            let _ = st.counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            ex_fail(mut sh, st, snap, ei, 503u16, "no_healthy_upstream", "All upstream instances are currently draining or unhealthy")
+        },
+    }
+}
+
+priv struct Dial { pub key: u64, pub addr: u32, pub port: u16, pub uds: Option<str>, pub authority: str }
+
+priv fn attempt_on(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, move node: std.sync.Shared<UpstreamNode>) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let dial: Dial = std.sync.Shared.with<UpstreamNode, Dial>(node, |nd: UpstreamNode| -> Dial {
+        let _ = nd.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        sharded_inc(nd.total_requests, sh.id.to_u64())
+        Dial { key: nd.key, addr: nd.addr.load(std.sync.Ordering.Acquire), port: nd.port, uds: nd.unix_path.clone(), authority: nd.authority.clone() }
+    })
+    let key: u64 = dial.key ^ (dial.addr.to_u64() << 32u64)
+    let fresh: bool = sh.exs[e].fresh_conn
+    sh.exs[e].fresh_conn = false
+    let ui: u32 = up_checkout(mut sh, key, fresh, !sh.exs[e].safe)
+    let u: u64 = ui.to_u64()
+    let old: Option<std.sync.Shared<UpstreamNode>> = std.mem.replace(mut sh.up_nodes[u], Option.Some(move node))
+    if move old is .Some(o) { release_shared_node(move o) }
+    sh.ups[u].key = key
+    sh.ups[u].node_key = dial.key
+    sh.ups[u].ex = ei
+    sh.ups[u].got_bytes = false
+    sh.ups[u].sent = false
+    sh.ups[u].headed = false
+    sh.ups[u].keep = true
+    sh.ups[u].paused = false
+    sh.ups[u].head_at = 0u64
+    sh.ups[u].body_at = 0u64
+    sh.ups[u].scan = 0u64
+    sh.ups[u].started_ns = sh.now_ns
+    sh.ups[u].deadline_ms = 0u64
+    if sh.exs[e].up_a == NONE { sh.exs[e].up_a = ui } else { sh.exs[e].up_b = ui }
+
+    let head: std.bytes.Bytes = std.mem.replace(mut sh.ups[u].head, std.bytes.Bytes.new())
+    head.clear()
+    let left: u64 = if sh.exs[e].deadline_ms > sh.now_ms { sh.exs[e].deadline_ms - sh.now_ms } else { 1u64 }
+    write_request_head(mut head, sh.exs[e], snap, dial.authority, left)
+    sh.ups[u].head = move head
+
+    if sh.ups[u].reused {
+        sh.ups[u].state = UP_BUSY
+    } else {
+        // 0 = connected, 1 = in progress, 2 = failed
+        let how: u8 = 2u8
+        if dial.uds is .Some(path) {
+            let got: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect_nonblocking(path.clone())?) } catch { _ => Option.None }
+            if move got is .Some(fd) { sh.ups[u].fd = std.os.into_raw(move fd); how = 0u8 }
+        } else if dial.addr != 0u32 {
+            let to: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: dial.addr }, port: dial.port }
+            let got: Option<std.os.TcpConnectStart> = try { Option.Some(std.sys.Net.connect_start(to)?) } catch { _ => Option.None }
+            match move got {
+                .Some(std.os.TcpConnectStart.Connected { fd }) => { sh.ups[u].fd = std.os.into_raw(move fd); how = 0u8 },
+                .Some(std.os.TcpConnectStart.InProgress { fd }) => { sh.ups[u].fd = std.os.into_raw(move fd); how = 1u8 },
+                .None => (),
+            }
+        }
+        sh.ups[u].state = if how == 1u8 { UP_CONNECTING } else { UP_BUSY }
+        if how == 2u8 { up_failed(mut sh, st, snap, u, UpFail.Connect); return }
+        if how == 1u8 {
+            let ms: u64 = std.sync.Shared.with<UpstreamCluster, u64>(snap.upstreams[sh.exs[e].cluster], |c: UpstreamCluster| -> u64 { c.connect_timeout_ms })
+            let at: u64 = sh.now_ms + ms
+            up_due(mut sh, u, at)
+            up_watch(mut sh, u)
+            return
+        }
+    }
+    if !up_send(mut sh, u) { up_failed(mut sh, st, snap, u, UpFail.Died); return }
+    up_watch(mut sh, u)
+}
+
+priv fn pair_in(list: Vec<HeaderPair>, name: [u8]) -> bool {
+    for p in list { if bytes_eq_ci(name, p.name) { return true } }
+    false
+}
+
+priv fn put_pair(mut out: std.bytes.Bytes, name: str, value: str) {
+    if !is_valid_header_value(value) { return }
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+const FORWARDED_NAMES: [str; 8] = [
+    "x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "x-forwarded-prefix", "x-forwarded-server", "forwarded",
+]
+
+/// The request line and headers OxidePHP receives.
+priv fn write_request_head(mut out: std.bytes.Bytes, x: Ex, snap: RuntimeSnapshot, authority: str, left_ms: u64) {
+    out.push_str(x.method)
+    out.push_str(" ")
+    out.push_str(x.target)
+    out.push_str(" HTTP/1.1\r\n")
+    if x.kind == K_AUTH {
+        put_pair(mut out, HDR_HOST, authority)
+        let i: u64 = 0u64
+        while i < x.hb.spans.len() {
+            if !bytes_eq_ci(x.hb.name(i), HDR_HOST) && !is_hop_by_hop_name(x.hb.name(i)) && !bytes_eq_ci(x.hb.name(i), HDR_CONTENT_LENGTH) {
+                put_header(mut out, x.hb.name(i), x.hb.value(i))
+            }
+            i += 1u64
+        }
+    } else {
+        let host: str = x.hb.get(HDR_HOST) ?? ""
+        put_pair(mut out, HDR_HOST, if host.len() > 0u64 { host } else { authority.clone() })
+        let nominated: Vec<str> = connection_nominated(x.hb)
+        let filling: bool = x.cache_lead || x.kind == K_REFRESH
+        let i: u64 = 0u64
+        while i < x.hb.spans.len() {
+            let n: [u8] = x.hb.name(i)
+            let drop: bool = is_hop_by_hop_name(n)
+                || bytes_eq_ci(n, HDR_HOST) || bytes_eq_ci(n, HDR_CONTENT_LENGTH) || bytes_eq_ci(n, "expect")
+                || bytes_eq_ci(n, HDR_X_OXIDE_DEADLINE_MS) || bytes_eq_ci(n, snap.request_id_header)
+                || name_in(snap.identity_headers, n)
+                || (nominated.len() > 0u64 && name_in(nominated, n))
+                || (if x.trusted { bytes_eq_ci(n, HDR_X_FORWARDED_FOR) || bytes_eq_ci(n, HDR_X_REAL_IP) } else { name_in(FORWARDED_NAMES, n) })
+                // The cache stores one identity body and one full answer for every client.
+                || (filling && (bytes_eq_ci(n, HDR_ACCEPT_ENCODING) || bytes_eq_ci(n, HDR_IF_NONE_MATCH) || bytes_eq_ci(n, "if-modified-since") || bytes_eq_ci(n, "range") || bytes_eq_ci(n, "if-range")))
+                || (if x.auth is .Some(o) { name_in(o.remaining_strip_headers, n) || pair_in(o.inject_headers, n) } else { false })
+                || pair_in(snap.router.routes[x.route].add_request_headers, n)
+            if !drop { put_header(mut out, n, x.hb.value(i)) }
+            i += 1u64
+        }
+        let chain: str = if x.trusted { x.hb.get(HDR_X_FORWARDED_FOR) ?? "" } else { "" }
+        put_pair(mut out, HDR_X_FORWARDED_FOR, if chain.len() > 0u64 { "$chain, ${x.peer_s}" } else { x.peer_s.clone() })
+        put_pair(mut out, HDR_X_REAL_IP, x.client_ip)
+        if !x.trusted || !x.hb.has(HDR_X_FORWARDED_PROTO) { put_pair(mut out, HDR_X_FORWARDED_PROTO, if x.tls { "https" } else { "http" }) }
+        if x.auth is .Some(o) {
+            for p in o.inject_headers {
+                if !pair_in(snap.router.routes[x.route].add_request_headers, std.bytes.of_str(p.name).view_of()) { put_pair(mut out, p.name, p.value) }
+            }
+        }
+        for p in snap.router.routes[x.route].add_request_headers { put_pair(mut out, p.name, p.value) }
+    }
+    put_pair(mut out, snap.request_id_header, x.req_id)
+    if snap.config.server.propagate_deadline || x.kind == K_AUTH {
+        out.push_str("x-oxide-deadline-ms: ")
+        out.push_u64(left_ms)
+        out.push_str("\r\n")
+    }
+    if x.body.len() > 0u64 || !(x.method == "GET" || x.method == "HEAD" || x.method == "OPTIONS") {
+        out.push_str("content-length: ")
+        out.push_u64(x.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+@derive(Copy, std.Eq)
+pub enum UpFail { Connect, Died, Protocol }
+
+/// Drops connection `u` from its exchange and closes it.
+priv fn up_detach(mut sh: Shard, u: u64) needs { ShardSvc } {
+    let e: u64 = sh.ups[u].ex.to_u64()
+    let ui: u32 = u.to_u32()
+    if sh.exs[e].up_a == ui { sh.exs[e].up_a = sh.exs[e].up_b; sh.exs[e].up_b = NONE }
+    else if sh.exs[e].up_b == ui { sh.exs[e].up_b = NONE }
+    up_close(mut sh, u)
+}
+
+priv fn note_node_error(sh: Shard, snap: RuntimeSnapshot, u: u64, connect: bool) {
+    let c: u64 = sh.exs[sh.ups[u].ex.to_u64()].cluster
+    if sh.up_nodes[u] is .Some(node) {
+        std.sync.Shared.with<UpstreamCluster, ()>(snap.upstreams[c], |cl: UpstreamCluster| {
+            std.sync.Shared.with<UpstreamNode, ()>(node, |nd: UpstreamNode| {
+                node_record_error(nd, cl.circuit_breaker, sh.now_ms)
+                if connect { nd.addr_stale.store(true, std.sync.Ordering.Release) }
+            })
+        })
+    }
+}
+
+priv fn attempts_left(sh: Shard, snap: RuntimeSnapshot, e: u64) -> bool {
+    std.sync.Shared.with<UpstreamCluster, bool>(snap.upstreams[sh.exs[e].cluster], |cl: UpstreamCluster| -> bool {
+        sh.exs[e].attempts + 1u64 < std.num.min<u64>(cl.retries + 1u64, cluster_node_count(cl))
+    })
+}
+
+priv fn retry_elsewhere(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, bad: u64) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    if !sh.exs[e].excluded.contains(bad) { sh.exs[e].excluded.push(bad) }
+    sh.exs[e].attempts += 1u64
+    let _ = st.counters.retries_performed.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    attempt(mut sh, st, snap, ei, false)
+}
+
+/// Decides what a failed connection means for its request. A request is only ever sent again when
+/// PHP cannot have run it, or when running it twice is harmless.
+pub fn up_failed(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64, why: UpFail) needs { ShardSvc } {
+    let ei: u32 = sh.ups[u].ex
+    let e: u64 = ei.to_u64()
+    let stale: bool = why == UpFail.Died && sh.ups[u].reused && !sh.ups[u].got_bytes
+    let headed: bool = sh.ups[u].headed
+    let unsent: bool = sh.ups[u].head_at == 0u64
+    let bad: u64 = sh.ups[u].node_key
+    if !stale { note_node_error(sh, snap, u, why == UpFail.Connect) }
+    up_detach(mut sh, u)
+    if sh.exs[e].up_a != NONE && !headed { return }
+    if headed {
+        let _ = st.counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        ex_fail(mut sh, st, snap, ei, 502u16, "upstream_error", "Upstream service unavailable")
+        return
+    }
+    if stale && (unsent || sh.exs[e].safe) {
+        sh.exs[e].fresh_conn = true
+        attempt(mut sh, st, snap, ei, false)
+        return
+    }
+    if (why == UpFail.Connect || unsent || sh.exs[e].safe) && attempts_left(sh, snap, e) {
+        retry_elsewhere(mut sh, st, snap, ei, bad)
+        return
+    }
+    let _ = st.counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    ex_fail(mut sh, st, snap, ei, 502u16, "upstream_error", "Upstream service unavailable")
+}
+
+pub fn up_eof(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64) needs { ShardSvc } {
+    if sh.ups[u].headed && sh.ups[u].framing is BodyFraming.UntilClose {
+        sh.ups[u].keep = false
+        up_complete(mut sh, st, snap, u)
+    } else {
+        up_failed(mut sh, st, snap, u, UpFail.Died)
+    }
+}
+
+/// Handles bytes that just arrived from OxidePHP.
+pub fn up_bytes(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64) needs { ShardSvc } {
+    let e: u64 = sh.ups[u].ex.to_u64()
+    while !sh.ups[u].headed {
+        let scan: u64 = sh.ups[u].scan
+        let rh: HeaderBlock = std.mem.replace(mut sh.exs[e].rh, HeaderBlock.new())
+        let step: ResponseHeadStep = parse_response_head(sh.ups[u].rx.view_of(), mut scan, UP_HEAD_MAX, sh.exs[e].is_head, mut rh)
+        sh.exs[e].rh = move rh
+        sh.ups[u].scan = scan
+        match step {
+            ResponseHeadStep.More => return,
+            ResponseHeadStep.Bad => { up_failed(mut sh, st, snap, u, UpFail.Protocol); return },
+            ResponseHeadStep.Whole { head } => {
+                sh.ups[u].rx.consume(head.end)
+                sh.ups[u].scan = 0u64
+                if head.status == 101u16 { up_failed(mut sh, st, snap, u, UpFail.Protocol); return }
+                if head.status < 200u16 { continue }
+                sh.ups[u].headed = true
+                sh.ups[u].framing = head.framing
+                sh.ups[u].keep = head.keep_alive
+                sh.ups[u].left = if head.framing is BodyFraming.Sized { len } { len } else { 0u64 }
+                if head.framing is BodyFraming.Chunked { sh.ups[u].dec = http.ChunkedDecoder.new() }
+                let gen: u32 = sh.ups[u].gen
+                if !on_head(mut sh, st, snap, u, head.status) || sh.ups[u].gen != gen { return }
+            },
+        }
+    }
+    up_body(mut sh, st, snap, u)
+}
+
+/// Judges a response head. `false` when this response is not the one the client gets.
+priv fn on_head(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64, status: u16) -> bool needs { ShardSvc } {
+    let ei: u32 = sh.ups[u].ex
+    let e: u64 = ei.to_u64()
+    let loaded: bool = false
+    let oxide: bool = false
+    let us: u64 = (std.sys.Clock.now() - sh.ups[u].started_ns) / 1000u64
+    if sh.up_nodes[u] is .Some(node) {
+        std.sync.Shared.with<UpstreamNode, ()>(node, |nd: UpstreamNode| {
+            oxide = nd.oxide_telemetry_seen.load(std.sync.Ordering.Relaxed)
+            if sh.exs[e].rh.find(HDR_X_OXIDE_LOAD) is .Some(i) {
+                loaded = true
+                if !node_apply_load_fast(nd, sh.exs[e].rh.value(i)) { node_apply_inband_load_header(nd, std.text.from_utf8_lossy(sh.exs[e].rh.value(i))) }
+            }
+            if sh.exs[e].rh.has(HDR_X_OXIDE_DRAINING) { node_mark_draining(nd) }
+            if status != 502u16 && status != 503u16 && status != 504u16 { node_record_success(nd, us) }
+        })
+    }
+    if status == 502u16 || status == 504u16 { note_node_error(sh, snap, u, false) }
+
+    if status == 503u16 {
+        // OxidePHP sheds before running PHP without its load header; every answer PHP produced has it.
+        let before_php: bool = oxide && !loaded && sh.exs[e].rh.has(HDR_RETRY_AFTER)
+        let rival: bool = sh.exs[e].up_b != NONE
+        let bad: u64 = sh.ups[u].node_key
+        if rival { up_detach(mut sh, u); return false }
+        if (before_php || sh.exs[e].safe) && attempts_left(sh, snap, e) {
+            up_detach(mut sh, u)
+            sh.exs[e].rh.clear()
+            retry_elsewhere(mut sh, st, snap, ei, bad)
+            return false
+        }
+    }
+    // First usable head wins; the other hedged attempt is dropped.
+    let other: u32 = if sh.exs[e].up_a == u.to_u32() { sh.exs[e].up_b } else { sh.exs[e].up_a }
+    if other != NONE { up_detach(mut sh, other.to_u64()) }
+    sh.exs[e].hedge_at_ms = 0u64
+    sh.exs[e].status = status
+    let at: u64 = sh.now_ms + sh.exs[e].timeout_ms
+    ex_deadline(mut sh, e, at)
+    if sh.exs[e].kind == K_AUTH { return true }
+    sharded_inc(st.counters.proxied_requests, sh.id.to_u64())
+
+    if sh.exs[e].rh.get(HDR_X_OXIDE_PURGE_TAGS) is .Some(raw) {
+        let tags: Vec<str> = split_csv(raw)
+        if tags.len() > 0u64 { let _ = snapshot_purge_edge_tags(snap, tags) }
+    }
+    if status >= 500u16 && sh.exs[e].stale is .Some(_) {
+        up_detach(mut sh, u)
+        serve_stale(mut sh, st, snap, ei)
+        return false
+    }
+    let known: Option<u64> = match sh.ups[u].framing {
+        BodyFraming.Sized { len } => Option.Some(len),
+        BodyFraming.Empty => Option.Some(0u64),
+        _ => Option.None,
+    }
+    if sh.exs[e].cache_lead || sh.exs[e].kind == K_REFRESH {
+        let cap: u64 = 0u64
+        if cache_of(snap, sh.exs[e].route) is .Some(c) {
+            if snap.edge_caches[c] is .Some(shared) {
+                std.sync.Shared.with<RouteEdgeCache, ()>(shared, |ec: RouteEdgeCache| {
+                    if edge_cache_response_ttl_policy(ec, status, sh.exs[e].rh.to_pairs()) is .Some(_) { cap = ec.max_body_bytes }
+                })
+            }
+        }
+        if cap > 0u64 && (known ?? 0u64) <= cap {
+            sh.exs[e].collect = true
+            sh.exs[e].collect_max = cap
+            return true
+        }
+        if sh.exs[e].kind == K_REFRESH {
+            up_detach(mut sh, u)
+            refresh_end(mut sh, st, snap, ei)
+            return false
+        }
+        cache_flight_end(mut sh, st, snap, e, false, false)
+    }
+    if snap.router.routes[sh.exs[e].route].compress && !sh.exs[e].is_head && sh.exs[e].enc != ClientEncoding.Identity {
+        let limit: u64 = snap.router.routes[sh.exs[e].route].buffer_response_bytes ?? COMPRESS_COLLECT_MAX
+        let n: u64 = known ?? 0u64
+        // Chunked answers may be live streams, so they are never held back to compress them.
+        if n >= COMPRESS_MIN_BYTES && n <= limit && !sh.exs[e].rh.has(HDR_CONTENT_ENCODING) && is_compressible_content_type(sh.exs[e].rh.get(HDR_CONTENT_TYPE) ?? "") {
+            sh.exs[e].collect = true
+            sh.exs[e].collect_max = n
+            return true
+        }
+    }
+    start_stream(mut sh, snap, ei, known)
+    true
+}
+
+priv fn start_stream(mut sh: Shard, snap: RuntimeSnapshot, ei: u32, known: Option<u64>) {
+    let e: u64 = ei.to_u64()
+    let own: Vec<HeaderPair> = Vec.new<HeaderPair>()
+    gateway_headers(sh.exs[e], snap, true, mut own)
+    write_head(mut sh, ei, true, own, known)
+}
+
+priv fn up_body(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64) needs { ShardSvc } {
+    let ei: u32 = sh.ups[u].ex
+    let e: u64 = ei.to_u64()
+    let rx: std.bytes.Bytes = std.mem.replace(mut sh.ups[u].rx, std.bytes.Bytes.new())
+    let done: bool = false
+    let bad: bool = false
+    let moved: bool = rx.len() > 0u64
+    match sh.ups[u].framing {
+        BodyFraming.Empty => { done = true },
+        BodyFraming.Sized { .. } => {
+            let n: u64 = std.num.min<u64>(sh.ups[u].left, rx.len())
+            sh.ups[u].left -= n
+            done = sh.ups[u].left == 0u64
+            put_body(mut sh, snap, e, rx.view_range(0u64, n))
+            rx.consume(n)
+        },
+        BodyFraming.Chunked => {
+            let dec: http.ChunkedDecoder = std.mem.replace(mut sh.ups[u].dec, http.ChunkedDecoder.new())
+            let plain: std.bytes.Bytes = std.mem.replace(mut sh.scratch, std.bytes.Bytes.new())
+            plain.clear()
+            let used: u64 = dec.feed(rx.view_of(), mut plain) catch { http.BadReply { .. } => { bad = true; 0u64 } }
+            done = !bad && dec.is_done()
+            rx.consume(used)
+            sh.ups[u].dec = move dec
+            put_body(mut sh, snap, e, plain.view_of())
+            recycle(mut plain)
+            sh.scratch = move plain
+        },
+        BodyFraming.UntilClose => {
+            put_body(mut sh, snap, e, rx.view_of())
+            rx.clear()
+        },
+    }
+    sh.ups[u].rx = move rx
+    if sh.exs[e].status == 0u16 { bad = true }
+    if bad { up_failed(mut sh, st, snap, u, UpFail.Protocol); return }
+    if done { up_complete(mut sh, st, snap, u); return }
+    if moved {
+        let at: u64 = sh.now_ms + sh.exs[e].timeout_ms
+        ex_deadline(mut sh, e, at)
+    }
+    if sh.exs[e].head_sent && sh.exs[e].down != NONE {
+        let d: u64 = sh.exs[e].down.to_u64()
+        let gen: u32 = sh.exs[e].gen
+        down_flush(mut sh, st, d)
+        if sh.exs[e].gen != gen || sh.exs[e].down == NONE || sh.downs[d].gen != sh.exs[e].down_gen { return }
+        if client_backlog(sh, d, sh.exs[e].stream) > PAUSE_AT {
+            // The client is slower than PHP. Its own write-stall timer takes over from the deadline.
+            sh.ups[u].paused = true
+            sh.exs[e].deadline_ms = 0u64
+        }
+    }
+}
+
+/// Takes decoded body bytes: into memory while collecting, else on to the client.
+priv fn put_body(mut sh: Shard, snap: RuntimeSnapshot, e: u64, data: [u8]) needs { ShardSvc } {
+    if data.len() == 0u64 { return }
+    if !sh.exs[e].collect { write_body(mut sh, e, data, false); return }
+    if sh.exs[e].rbody.len() + data.len() <= sh.exs[e].collect_max {
+        sh.exs[e].rbody.push_bytes(data)
+        return
+    }
+    if sh.exs[e].kind != K_CLIENT { sh.exs[e].status = 0u16; return }
+    // Larger than the cache accepts: stop collecting and stream from here on.
+    sh.exs[e].collect = false
+    start_stream(mut sh, snap, e.to_u32(), Option.None)
+    let held: std.bytes.Bytes = std.mem.replace(mut sh.exs[e].rbody, std.bytes.Bytes.new())
+    write_body(mut sh, e, held.view_of(), false)
+    write_body(mut sh, e, data, false)
+}
+
+/// The response is complete: gives the connection back, then finishes the exchange.
+priv fn up_complete(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64) needs { ShardSvc } {
+    let ei: u32 = sh.ups[u].ex
+    let e: u64 = ei.to_u64()
+    sh.exs[e].up_a = NONE
+    sh.exs[e].up_b = NONE
+    sh.exs[e].deadline_ms = 0u64
+    let (idle_ms, max_idle) = std.sync.Shared.with<UpstreamCluster, (u64, u64)>(snap.upstreams[sh.exs[e].cluster], |c: UpstreamCluster| -> (u64, u64) { (c.pool_idle_timeout_ms, c.pool_max_idle_per_host) })
+    up_park(mut sh, u, idle_ms, max_idle)
+    if sh.exs[e].kind == K_AUTH { auth_answer(mut sh, st, snap, ei, Option.None); return }
+    if !sh.exs[e].collect {
+        cache_flight_end(mut sh, st, snap, e, false, false)
+        if sh.exs[e].down == NONE { ex_uncount(mut sh, st, e); ex_discard(mut sh, ei); return }
+        write_body(mut sh, e, "", true)
+        ex_finish(mut sh, st, snap, ei)
+        return
+    }
+    collected(mut sh, st, snap, ei)
+}
+
+priv fn collected(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let body: std.bytes.Bytes = std.mem.replace(mut sh.exs[e].rbody, std.bytes.Bytes.new())
+    let bytes: Vec<u8> = body.into_vec()
+    let headers: Vec<HeaderPair> = sh.exs[e].rh.to_pairs()
+    if sh.exs[e].cache_lead || sh.exs[e].kind == K_REFRESH {
+        let stored: bool = false
+        let entry: Option<CachedResponse> = Option.None
+        if cache_of(snap, sh.exs[e].route) is .Some(c) {
+            if snap.edge_caches[c] is .Some(shared) {
+                std.sync.Shared.with<RouteEdgeCache, ()>(shared, |ec: RouteEdgeCache| {
+                    let .Some(policy) = edge_cache_response_ttl_policy(ec, sh.exs[e].status, headers) else { return }
+                    let now: u64 = std.sys.Clock.now()
+                    let kept: Vec<HeaderPair> = headers.clone()
+                    strip_hop_by_hop(mut kept)
+                    strip_internal_oxide_headers(mut kept)
+                    headers_remove(mut kept, snap.request_id_header)
+                    let made: CachedResponse = make_cached_response(sh.exs[e].status, kept, bytes, policy, ec.compress, now)
+                    if ec.epoch.load(std.sync.Ordering.Acquire) == sh.exs[e].cache_epoch {
+                        if headers_get(headers, HDR_X_OXIDE_CACHE_TAGS) is .Some(tags) { edge_cache_register_tags(ec, sh.exs[e].cache_key, tags) }
+                        edge_cache_put(ec, sh.exs[e].cache_key, made, now)
+                        // A purge between the check and the store would have missed this entry.
+                        if ec.epoch.load(std.sync.Ordering.Acquire) != sh.exs[e].cache_epoch { edge_cache_invalidate_key(ec, sh.exs[e].cache_key) } else { stored = true }
+                    }
+                    entry = Option.Some(made)
+                })
+            }
+        }
+        if sh.exs[e].kind == K_REFRESH { refresh_end(mut sh, st, snap, ei); return }
+        cache_flight_end(mut sh, st, snap, e, stored, false)
+        if entry is .Some(made) { respond_cached(mut sh, st, snap, ei, made, "MISS"); return }
+    }
+    strip_hop_by_hop(mut headers)
+    strip_internal_oxide_headers(mut headers)
+    headers_remove(mut headers, HDR_CONTENT_LENGTH)
+    let out: Vec<u8> = move bytes
+    if compress_buffered_body(out.view_of(), sh.exs[e].enc) is .Some((small, name)) {
+        out = small
+        headers_set(mut headers, HDR_CONTENT_ENCODING, name)
+        headers_remove(mut headers, HDR_ETAG)
+        let vary: str = headers_get(headers, HDR_VARY) ?? ""
+        if vary.len() == 0u64 { headers_set(mut headers, HDR_VARY, "Accept-Encoding") }
+        else if vary != "*" && !csv_has_token(vary, HDR_ACCEPT_ENCODING) { headers_set(mut headers, HDR_VARY, "$vary, Accept-Encoding") }
+    }
+    respond(mut sh, st, snap, ei, GatewayResponse { status: sh.exs[e].status, headers, body: move out }, true)
+}
+
+priv fn refresh_end(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) {
+    let e: u64 = ei.to_u64()
+    if cache_of(snap, sh.exs[e].route) is .Some(c) {
+        if snap.edge_caches[c] is .Some(shared) {
+            std.sync.Shared.with<RouteEdgeCache, ()>(shared, |ec: RouteEdgeCache| { edge_cache_clear_revalidating(ec, sh.exs[e].cache_key) })
+        }
+    }
+    ex_discard(mut sh, ei)
+}
+
+priv fn serve_stale(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let held: Option<CachedResponse> = std.mem.replace(mut sh.exs[e].stale, Option.None)
+    let .Some(entry) = held else { return }
+    if cache_of(snap, sh.exs[e].route) is .Some(c) {
+        if snap.edge_caches[c] is .Some(shared) {
+            std.sync.Shared.with<RouteEdgeCache, ()>(shared, |ec: RouteEdgeCache| { sharded_inc(ec.stale_hits, sh.id.to_u64()) })
+        }
+    }
+    cache_flight_end(mut sh, st, snap, e, false, false)
+    respond_cached(mut sh, st, snap, ei, entry, "STALE-IF-ERROR")
+}
+
+// =========================================================================
+// Responses
+// =========================================================================
+
+/// Headers the gateway itself sets. They replace upstream lines of the same name, except `Vary`.
+priv fn gateway_headers(x: Ex, snap: RuntimeSnapshot, proxied: bool, mut out: Vec<HeaderPair>) {
+    if x.route != NO_IDX {
+        if proxied {
+            if x.auth is .Some(o) {
+                for p in o.expose_headers { headers_set(mut out, p.name.clone(), p.value.clone()) }
+            }
+            for p in snap.router.routes[x.route].add_response_headers { headers_set(mut out, p.name.clone(), p.value.clone()) }
+            if x.rl_left is .Some(n) { headers_set(mut out, HDR_X_RATELIMIT_REMAINING, "$n") }
+        }
+        if snap.router.routes[x.route].cors is .Some(c) { cors_apply_response_headers(c, x.hb.get(HDR_ORIGIN), mut out) }
+    } else if snap.global_cors is .Some(c) {
+        cors_apply_response_headers(c, x.hb.get(HDR_ORIGIN), mut out)
+    }
+    headers_set(mut out, snap.request_id_header.clone(), x.req_id.clone())
+}
+
+priv fn h2_field(name: [u8], value: [u8]) -> http.H2Field {
+    let n: Vec<u8> = name.to_vec()
+    let i: u64 = 0u64
+    while i < n.len() { n[i] = ascii_lower_byte(n[i]); i += 1u64 }
+    http.H2Field { name: move n, value: value.to_vec(), never_index: false }
+}
+
+/// Writes the response head. `known` is the body length when it is known up front.
+priv fn write_head(mut sh: Shard, ei: u32, use_rh: bool, own: Vec<HeaderPair>, known: Option<u64>) {
+    let e: u64 = ei.to_u64()
+    if sh.exs[e].down == NONE { return }
+    let d: u64 = sh.exs[e].down.to_u64()
+    let status: u16 = sh.exs[e].status
+    let h2: bool = sh.exs[e].stream != 0u32
+    let bodyless: bool = status == 204u16 || status == 304u16
+    let no_body: bool = bodyless || sh.exs[e].is_head
+    sh.exs[e].head_sent = true
+    sh.exs[e].state = EX_SENDING
+    let out: std.bytes.Bytes = std.mem.replace(mut sh.downs[d].tx, std.bytes.Bytes.new())
+    let fields: Vec<http.H2Field> = Vec.new<http.H2Field>()
+    if h2 { fields.push(h2_field(":status", std.bytes.of_str("$status").view_of())) } else { put_status_line(mut out, status) }
+    let has_len: bool = false
+    let has_date: bool = false
+    if use_rh {
+        let nominated: Vec<str> = connection_nominated(sh.exs[e].rh)
+        let i: u64 = 0u64
+        while i < sh.exs[e].rh.spans.len() {
+            let n: [u8] = sh.exs[e].rh.name(i)
+            let v: [u8] = sh.exs[e].rh.value(i)
+            i += 1u64
+            if is_hop_by_hop_name(n) || (nominated.len() > 0u64 && name_in(nominated, n)) { continue }
+            if n.len() > 8u64 && bytes_eq_ci(n[0u64..8u64], "x-oxide-") {
+                if bytes_eq_ci(n, HDR_X_OXIDE_LOAD) || bytes_eq_ci(n, HDR_X_OXIDE_DRAINING) || bytes_eq_ci(n, HDR_X_OXIDE_CACHE_TAGS) || bytes_eq_ci(n, HDR_X_OXIDE_PURGE_TAGS) { continue }
+            }
+            if bytes_eq_ci(n, HDR_CONTENT_LENGTH) {
+                // Kept only where it describes a body that is not sent; otherwise written below.
+                if !no_body || status == 204u16 || has_len { continue }
+                has_len = true
+            } else if !bytes_eq_ci(n, HDR_VARY) && pair_in(own, n) {
+                continue
+            }
+            if bytes_eq_ci(n, "date") { has_date = true }
+            if h2 { fields.push(h2_field(n, v)) } else { put_header(mut out, n, v) }
+        }
+    }
+    for p in own {
+        if eq_ci(p.name, HDR_CONTENT_LENGTH) || eq_ci(p.name, HDR_CONNECTION) || eq_ci(p.name, HDR_TRANSFER_ENCODING) { continue }
+        if eq_ci(p.name, "date") { has_date = true }
+        if h2 { fields.push(h2_field(std.bytes.of_str(p.name).view_of(), std.bytes.of_str(p.value).view_of())) } else { put_pair(mut out, p.name, p.value) }
+    }
+    if !has_date && !h2 { out.push_bytes(sh.date[0u64..37u64]) }
+    if !bodyless && !has_len {
+        if known is .Some(n) {
+            if h2 { fields.push(h2_field(HDR_CONTENT_LENGTH, std.bytes.of_str("$n").view_of())) } else {
+                out.push_str("content-length: ")
+                out.push_u64(n)
+                out.push_str("\r\n")
+            }
+        } else if !h2 && !sh.exs[e].is_head {
+            if sh.exs[e].http10 { sh.exs[e].keep = false } else {
+                sh.exs[e].chunked_out = true
+                out.push_str("transfer-encoding: chunked\r\n")
+            }
+        }
+    }
+    if h2 {
+        let held: Option<http.H2Conn> = std.mem.replace(mut sh.downs[d].h2, Option.None)
+        if move held is .Some(c) {
+            let ok: bool = try { c.respond_head(sh.exs[e].stream, fields, no_body, mut out)?; true } catch { _ => false }
+            if !ok { c.cancel(sh.exs[e].stream, mut out) }
+            sh.downs[d].h2 = Option.Some(move c)
+        }
+    } else {
+        if sh.closing { sh.exs[e].keep = false }
+        if !sh.exs[e].keep { out.push_str("connection: close\r\n") }
+        else if sh.exs[e].http10 { out.push_str("connection: keep-alive\r\n") }
+        out.push_str("\r\n")
+    }
+    sh.downs[d].tx = move out
+}
+
+priv fn write_body(mut sh: Shard, e: u64, data: [u8], end: bool) {
+    if sh.exs[e].down == NONE { return }
+    let d: u64 = sh.exs[e].down.to_u64()
+    let status: u16 = sh.exs[e].status
+    if sh.exs[e].is_head || status == 204u16 || status == 304u16 { return }
+    if sh.exs[e].stream != 0u32 {
+        let held: Option<http.H2Conn> = std.mem.replace(mut sh.downs[d].h2, Option.None)
+        if move held is .Some(c) {
+            let ok: bool = try { c.respond_data(sh.exs[e].stream, data, end, mut sh.downs[d].tx)?; true } catch { _ => false }
+            if !ok { c.cancel(sh.exs[e].stream, mut sh.downs[d].tx) }
+            sh.downs[d].h2 = Option.Some(move c)
+        }
+        return
+    }
+    if !sh.exs[e].chunked_out { sh.downs[d].tx.push_bytes(data); return }
+    if data.len() > 0u64 {
+        let digits: u64 = 1u64
+        while digits < 16u64 && (data.len() >> (digits * 4u64)) != 0u64 { digits += 1u64 }
+        sh.downs[d].tx.push_hex(data.len(), digits, std.enc.Case.Lower)
+        sh.downs[d].tx.push_str("\r\n")
+        sh.downs[d].tx.push_bytes(data)
+        sh.downs[d].tx.push_str("\r\n")
+    }
+    if end { sh.downs[d].tx.push_str("0\r\n\r\n") }
+}
+
+/// Answers with a complete response the gateway holds in memory.
+priv fn respond(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, resp: GatewayResponse, proxied: bool) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    sh.exs[e].status = resp.status
+    let headers: Vec<HeaderPair> = resp.headers.clone()
+    let own: Vec<HeaderPair> = Vec.new<HeaderPair>()
+    if !sh.admin { gateway_headers(sh.exs[e], snap, proxied, mut own) }
+    for p in own {
+        if p.name == HDR_VARY { headers_append(mut headers, p.name.clone(), p.value.clone()) } else { headers_set(mut headers, p.name.clone(), p.value.clone()) }
+    }
+    write_head(mut sh, ei, false, headers, Option.Some(resp.body.len()))
+    write_body(mut sh, e, resp.body.view_of(), true)
+    ex_finish(mut sh, st, snap, ei)
+}
+
+pub fn ex_refuse(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, status: u16, code: str, message: str) needs { ShardSvc } {
+    let resp: GatewayResponse = json_error_response(status, code, message, snap.request_id_header, sh.exs[ei.to_u64()].req_id)
+    if status == 503u16 { headers_set(mut resp.headers, HDR_RETRY_AFTER, "1") }
+    respond(mut sh, st, snap, ei, resp, false)
+}
+
+/// The upstream side failed for good.
+priv fn ex_fail(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, status: u16, code: str, message: str) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    sh.exs[e].hedge_at_ms = 0u64
+    sh.exs[e].deadline_ms = 0u64
+    if sh.exs[e].kind == K_AUTH { auth_answer(mut sh, st, snap, ei, Option.Some("Auth upstream request failed: $code")); return }
+    if sh.exs[e].kind == K_REFRESH { refresh_end(mut sh, st, snap, ei); return }
+    cache_flight_end(mut sh, st, snap, e, false, false)
+    if sh.exs[e].down == NONE { ex_uncount(mut sh, st, e); ex_discard(mut sh, ei); return }
+    if sh.exs[e].head_sent {
+        // The client already has a status line: only cutting the response short tells the truth.
+        let d: u64 = sh.exs[e].down.to_u64()
+        if sh.exs[e].stream == 0u32 {
+            sh.exs[e].keep = false
+        } else {
+            let held: Option<http.H2Conn> = std.mem.replace(mut sh.downs[d].h2, Option.None)
+            if move held is .Some(c) {
+                c.reset(sh.exs[e].stream, http.H2Code.Internal, mut sh.downs[d].tx)
+                sh.downs[d].h2 = Option.Some(move c)
+            }
+        }
+        ex_finish(mut sh, st, snap, ei)
+        return
+    }
+    if sh.exs[e].stale is .Some(_) { serve_stale(mut sh, st, snap, ei); return }
+    sh.exs[e].rh.clear()
+    ex_refuse(mut sh, st, snap, ei, status, code, message)
+}
+
+/// The response has been handed to the connection.
+priv fn ex_finish(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let d32: u32 = sh.exs[e].down
+    let stream: u32 = sh.exs[e].stream
+    let keep: bool = sh.exs[e].keep
+    if sh.exs[e].route != NO_IDX {
+        let ns: u64 = std.sys.Clock.now() - sh.exs[e].started_ns
+        std.sync.Shared.with<RouteLatencyMetrics, ()>(snap.route_latencies[sh.exs[e].route], |m: RouteLatencyMetrics| { route_latency_observe(m, sh.exs[e].status, ns) })
+    }
+    ex_uncount(mut sh, st, e)
+    ex_discard(mut sh, ei)
+    if d32 == NONE { return }
+    let d: u64 = d32.to_u64()
+    if stream != 0u32 {
+        let i: u64 = 0u64
+        while i < sh.downs[d].h2_exs.len() {
+            if sh.downs[d].h2_exs[i] == ei { let _ = sh.downs[d].h2_exs.swap_remove(i) ?? NONE; break }
+            i += 1u64
+        }
+        h2_settle(mut sh, st, d)
+        return
+    }
+    sh.downs[d].ex = NONE
+    if keep {
+        sh.downs[d].phase = PH_IDLE
+        sh.downs[d].deadline_ms = sh.now_ms + sh.lim.keep_ms
+        let at: u64 = sh.downs[d].deadline_ms
+        note_due(mut sh, at)
+        if sh.downs[d].rx.len() > 0u64 { sh.again.push(d32) }
+    } else {
+        sh.downs[d].close_after = true
+    }
+    down_flush(mut sh, st, d)
+}
+
+priv fn ex_uncount(mut sh: Shard, st: GatewayState, e: u64) {
+    if sh.exs[e].counted {
+        sh.exs[e].counted = false
+        let _ = st.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Ends an exchange nobody is waiting for: closes its OxidePHP connections and releases its flights.
+pub fn ex_abandon(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    if sh.exs[e].child != NONE {
+        let c: u32 = sh.exs[e].child
+        sh.exs[e].child = NONE
+        ex_abandon(mut sh, st, snap, c)
+    }
+    if sh.exs[e].up_b != NONE { up_detach(mut sh, sh.exs[e].up_b.to_u64()) }
+    if sh.exs[e].up_a != NONE { up_detach(mut sh, sh.exs[e].up_a.to_u64()) }
+    if sh.exs[e].route != NO_IDX {
+        auth_flight_end(mut sh, st, snap, e, false, true)
+        cache_flight_end(mut sh, st, snap, e, false, true)
+    }
+    ex_uncount(mut sh, st, e)
+    if sh.exs[e].kind == K_REFRESH { refresh_end(mut sh, st, snap, ei) } else { ex_discard(mut sh, ei) }
+}
+
+pub fn ex_timer(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    if sh.exs[e].deadline_ms > 0u64 && sh.now_ms >= sh.exs[e].deadline_ms {
+        sh.exs[e].deadline_ms = 0u64
+        if sh.exs[e].state == EX_AUTH_WAIT || sh.exs[e].state == EX_CACHE_WAIT {
+            // The leader is slow: stop depending on it. Its later mail no longer matches the state.
+            wait_over(mut sh, st, snap, ei)
+            return
+        }
+        let _ = st.counters.upstream_timeouts.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        while sh.exs[e].up_a != NONE {
+            let u: u64 = sh.exs[e].up_a.to_u64()
+            note_node_error(sh, snap, u, false)
+            up_detach(mut sh, u)
+        }
+        ex_fail(mut sh, st, snap, ei, 504u16, "upstream_timeout", "Upstream service timed out")
+        return
+    }
+    if sh.exs[e].hedge_at_ms > 0u64 && sh.now_ms >= sh.exs[e].hedge_at_ms {
+        sh.exs[e].hedge_at_ms = 0u64
+        if sh.exs[e].state != EX_UPSTREAM || sh.exs[e].up_a == NONE || sh.exs[e].up_b != NONE { return }
+        let first: u64 = sh.ups[sh.exs[e].up_a.to_u64()].node_key
+        if !sh.exs[e].excluded.contains(first) { sh.exs[e].excluded.push(first) }
+        attempt(mut sh, st, snap, ei, true)
+    }
+}
+
+priv fn wait_over(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    sh.exs[e].deadline_ms = 0u64
+    if sh.exs[e].state == EX_AUTH_WAIT {
+        if snap.router.routes[sh.exs[e].route].auth_idx is .Some(a) { auth_run(mut sh, st, snap, ei, a) }
+    } else {
+        proxy(mut sh, st, snap, ei)
+    }
+}
+
+pub fn ex_mail(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u32, kind: MailKind) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let waiting: bool = sh.exs[e].state == EX_AUTH_WAIT || sh.exs[e].state == EX_CACHE_WAIT
+    match kind {
+        MailKind.Stored | MailKind.Retry => {
+            if !waiting { return }
+            sh.exs[e].deadline_ms = 0u64
+            let r: u64 = sh.exs[e].route
+            if sh.exs[e].state == EX_AUTH_WAIT {
+                if snap.router.routes[r].auth_idx is .Some(a) { auth_compete(mut sh, st, snap, ei, a, true) }
+            } else if cache_of(snap, r) is .Some(c) {
+                cache_compete(mut sh, st, snap, ei, c, true)
+            }
+        },
+        MailKind.Alone => { if waiting { wait_over(mut sh, st, snap, ei) } },
+        MailKind.JwksDone => {
+            if sh.exs[e].state != EX_AUTH { return }
+            if snap.router.routes[sh.exs[e].route].auth_idx is .Some(a) { auth_run(mut sh, st, snap, ei, a) }
+        },
+        MailKind.RedisDone { result } => {
+            if sh.exs[e].state != EX_AUTH { return }
+            let .Some(a) = snap.router.routes[sh.exs[e].route].auth_idx else { return }
+            let step: AuthStep = std.sync.Shared.with<CompiledAuthPolicy, AuthStep>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> AuthStep { auth_tier_redis(p, sh.exs[e].jwt, result) })
+            auth_next(mut sh, st, snap, ei, a, step)
+        },
+    }
+}

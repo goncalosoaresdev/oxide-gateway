@@ -165,7 +165,50 @@ pub fn redis_render_key(
     Option.Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
+/// One persistent connection per Redis URL and worker thread.
+pub linear struct RedisSlot { pub url: str, pub client: Option<redis.Client> }
+
+pub fn release_redis_slot(move s: RedisSlot) needs { std.sys.Net, std.sys.Poll } {
+    let RedisSlot { client, .. } = move s
+    if move client is .Some(c) { c.close() }
+}
+
+priv fn redis_slot_of(mut conns: Vec<RedisSlot>, url: str) -> u64 {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].url == url { return i }
+        i += 1u64
+    }
+    conns.push_linear(RedisSlot { url: url.clone(), client: Option.None })
+    i
+}
+
+/// Runs `op` on the pooled connection; one that went stale while idle is replaced once.
+priv fn redis_run<R>(mut conns: Vec<RedisSlot>, r: CompiledRedisAuth, op: |mut redis.Client| -> Option<R>) -> Option<R>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let at: u64 = redis_slot_of(mut conns, r.url)
+    let had: Option<redis.Client> = std.mem.replace(mut conns[at].client, Option.None)
+    if move had is .Some(c) {
+        if op(mut c) is .Some(v) {
+            if std.mem.replace(mut conns[at].client, Option.Some(move c)) is .Some(old) { old.close() }
+            return Option.Some(v)
+        }
+        c.close()
+    }
+    let fresh: Option<redis.Client> = try { Option.Some(redis.Client.connect(r.redis_cfg.clone())?) } catch { _ => Option.None }
+    let .Some(c) = move fresh else { return Option.None }
+    match op(mut c) {
+        .Some(v) => {
+            if std.mem.replace(mut conns[at].client, Option.Some(move c)) is .Some(old) { old.close() }
+            Option.Some(v)
+        },
+        .None => { c.close(); Option.None },
+    }
+}
+
 pub fn redis_lookup(
+    mut conns: Vec<RedisSlot>,
     r: CompiledRedisAuth,
     req_headers: Vec<HeaderPair>,
     jwt_claims: Option<std.json.Value>,
@@ -175,23 +218,12 @@ pub fn redis_lookup(
         return RedisLookupResult.Miss
     }
 
-    let client: redis.Client = try {
-        redis.Client.connect(r.redis_cfg.clone())?
-    } catch {
-        _ => {
-            let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            return RedisLookupResult.Error { message: "Redis connect failed" }
-        },
-    }
-    defer client.close()
-
-    let raw_opt: Option<str> = try {
-        client.get_str(key.clone())?
-    } catch {
-        _ => {
-            let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            return RedisLookupResult.Error { message: "Redis GET failed" }
-        },
+    let got: Option<Option<str>> = redis_run<Option<str>>(mut conns, r, |mut c: redis.Client| -> Option<Option<str>> {
+        try { Option.Some(c.get_str(key.clone())?) } catch { _ => Option.None }
+    })
+    let .Some(raw_opt) = got else {
+        let _ = r.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        return RedisLookupResult.Error { message: "Redis GET failed" }
     }
 
     let .Some(payload_str) = raw_opt else {
@@ -227,6 +259,7 @@ pub fn redis_lookup(
 }
 
 pub fn redis_write_back(
+    mut conns: Vec<RedisSlot>,
     r: CompiledRedisAuth,
     req_headers: Vec<HeaderPair>,
     jwt_claims: Option<std.json.Value>,
@@ -256,15 +289,9 @@ pub fn redis_write_back(
     let eff_ttl: u64 = if ttl_secs > 0u64 && ttl_secs < r.write_ttl_secs { ttl_secs } else { r.write_ttl_secs }
     let eff_ttl2: u64 = std.num.max<u64>(eff_ttl, 1u64)
 
-    let client_opt: Option<redis.Client> = try {
-        Option.Some(redis.Client.connect(r.redis_cfg.clone())?)
-    } catch {
-        _ => Option.None,
-    }
-    if move client_opt is .Some(c) {
-        defer c.close()
-        let _ = try { c.set_ex(key, payload, eff_ttl2)?; () } catch { _ => () }
-    }
+    let _ = redis_run<bool>(mut conns, r, |mut c: redis.Client| -> Option<bool> {
+        try { c.set_ex(key.clone(), payload.clone(), eff_ttl2)?; Option.Some(true) } catch { _ => Option.None }
+    })
 }
 
 /// Extracts message payload from a Redis Pub/Sub push frame `["message", channel, payload]`.

@@ -11,6 +11,11 @@ pub struct GatewayState {
     pub req_seq: std.sync.Atomic<u64>,
     pub boot_seed: u64,
     pub log_json: bool,
+    pub hub: std.sync.Shared<std.sync.Mutex<MailHub>>,
+    /// Bumped on every reload; shards compare it instead of locking the snapshot slot each turn.
+    pub snap_epoch: std.sync.Atomic<u64>,
+    /// Second shutdown signal: stop waiting for running requests.
+    pub abort: std.sync.Atomic<bool>,
 }
 
 pub fn new_gateway_state_with_env(
@@ -33,6 +38,9 @@ pub fn new_gateway_state_with_env(
         req_seq: std.sync.Atomic.new<u64>(1u64),
         boot_seed,
         log_json,
+        hub: new_mail_hub(),
+        snap_epoch: std.sync.Atomic.new<u64>(1u64),
+        abort: std.sync.Atomic.new<bool>(false),
     }
     std.sync.Shared.new(move st)
 }
@@ -47,7 +55,8 @@ pub fn new_gateway_state(
 
 pub fn release_gateway_state(move s: std.sync.Shared<GatewayState>) {
     std.sync.Shared.release_with<GatewayState>(move s, |move st: GatewayState| {
-        let GatewayState { snapshot_slot, .. } = move st
+        let GatewayState { snapshot_slot, hub, .. } = move st
+        release_mail_hub(move hub)
         std.sync.Shared.release_mutex_with<std.sync.Shared<RuntimeSnapshot>>(
             move snapshot_slot,
             |move snap: std.sync.Shared<RuntimeSnapshot>| {
@@ -66,7 +75,7 @@ pub fn gateway_load_snapshot(st: GatewayState) -> std.sync.Shared<RuntimeSnapsho
     )
 }
 
-pub fn gateway_swap_snapshot(st: GatewayState, move new_snap: std.sync.Shared<RuntimeSnapshot>) needs { std.sys.Net } {
+pub fn gateway_swap_snapshot(st: GatewayState, move new_snap: std.sync.Shared<RuntimeSnapshot>) {
     let old: std.sync.Shared<RuntimeSnapshot> = std.sync.Shared.with_mutex<std.sync.Shared<RuntimeSnapshot>, std.sync.Shared<RuntimeSnapshot>>(
         st.snapshot_slot,
         |mut slot: std.sync.Shared<RuntimeSnapshot>| -> std.sync.Shared<RuntimeSnapshot> {
@@ -79,23 +88,26 @@ pub fn gateway_swap_snapshot(st: GatewayState, move new_snap: std.sync.Shared<Ru
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(s.stop_bg, |a: std.sync.Atomic<bool>| {
             a.store(true, std.sync.Ordering.Release)
         })
-        snapshot_close_upstream_pools(s)
     })
     release_shared_snapshot(move old)
+    let _ = st.snap_epoch.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    hub_wake_all(st.hub)
 }
 
-pub fn gateway_reload_from_disk(st: GatewayState) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } fails { ConfigError } {
+pub fn gateway_reload_from_disk(st: GatewayState) needs { std.sys.Fs, std.sys.Stdio, std.sys.Dns } fails { ConfigError } {
     let .Some(path) = st.config_path.clone() else {
         fail ConfigError { message: "No config file path configured for reload" }
     }
     let new_cfg: GatewayConfig = load_config_file_with_env(path.clone(), st.env_snapshot)?
     let snap: RuntimeSnapshot = compile_runtime_snapshot(new_cfg)?
+    snapshot_resolve_upstreams(snap)
     gateway_swap_snapshot(st, std.sync.Shared.new(move snap))
     log_info(st.log_json, "Reloaded gateway configuration live from '$path'")
 }
 
-pub fn gateway_reload_config(st: GatewayState, new_cfg: GatewayConfig) needs { std.sys.Fs, std.sys.Net } fails { ConfigError } {
+pub fn gateway_reload_config(st: GatewayState, new_cfg: GatewayConfig) needs { std.sys.Fs, std.sys.Dns } fails { ConfigError } {
     let snap: RuntimeSnapshot = compile_runtime_snapshot(new_cfg)?
+    snapshot_resolve_upstreams(snap)
     gateway_swap_snapshot(st, std.sync.Shared.new(move snap))
 }
 
@@ -190,7 +202,7 @@ pub fn build_stats_json(st: GatewayState, snap: RuntimeSnapshot) -> str needs { 
             snap.upstreams[ui],
             |c: UpstreamCluster| -> UpstreamStats { cluster_stats(c, now_ms) },
         )
-        out.push_str("\"${json_escape(ust.name)}\":{\"protocol\":\"${ust.protocol}\",\"h2c_connections\":${ust.h2c_connections},\"nodes\":[")
+        out.push_str("\"${json_escape(ust.name)}\":{\"protocol\":\"${ust.protocol}\",\"nodes\":[")
         let ni: u64 = 0u64
         while ni < ust.nodes.len() {
             if ni > 0u64 { out.push_str(",") }
@@ -299,46 +311,10 @@ pub fn build_prometheus_metrics(st: GatewayState, snap: RuntimeSnapshot) -> str 
 // Public & Admin Request Dispatchers
 // =========================================================================
 
-pub fn handle_public_request(
-    st: GatewayState,
-    req: InboundRequest,
-    remote_ip: str,
-    is_tls: bool,
-    stripe: u64,
-) -> GatewayResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
-    sharded_inc(st.counters.total_requests, stripe)
-    let _ = st.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-    defer { let _ = st.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) }
-
-    let snap_shared: std.sync.Shared<RuntimeSnapshot> = gateway_load_snapshot(st)
-    defer release_shared_snapshot(move snap_shared)
-
-    let seq: u64 = st.req_seq.fetch_add(1u64, std.sync.Ordering.Relaxed)
-    std.sync.Shared.with<RuntimeSnapshot, GatewayResponse>(snap_shared, |snap: RuntimeSnapshot| -> GatewayResponse {
-        let request_id: str = resolve_request_id(req.headers.clone(), snap.request_id_header.clone(), st.boot_seed, seq)
-
-        if snap.config.server.expose_healthz
-            && (eq_ci(req.method.clone(), "GET") || eq_ci(req.method.clone(), "HEAD"))
-            && (req.path == "/healthz" || req.path == "/up")
-        {
-            sharded_inc(st.counters.healthz_hits, stripe)
-            return build_healthz_response(st, snap, eq_ci(req.method, "HEAD"), request_id)
-        }
-
-        if snap.config.server.expose_stats_on_main && eq_ci(req.method.clone(), "GET") && req.path == "/_oxide/stats" {
-            let body: str = build_stats_json(st, snap)
-            let hdrs: Vec<HeaderPair> = [HeaderPair { name: HDR_CONTENT_TYPE, value: "application/json" }]
-            return GatewayResponse { status: 200u16, headers: hdrs, body: std.bytes.of_str(body) }
-        }
-
-        proxy_request(snap, st.counters, req, remote_ip, request_id, is_tls, stripe, st.log_json)
-    })
-}
-
 pub fn handle_admin_request(
     st: GatewayState,
     req: InboundRequest,
-) -> GatewayResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+) -> GatewayResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Dns } {
     let snap_shared: std.sync.Shared<RuntimeSnapshot> = gateway_load_snapshot(st)
     defer release_shared_snapshot(move snap_shared)
 
@@ -433,723 +409,6 @@ pub fn handle_admin_request(
 }
 
 // =========================================================================
-// Wire Serialization & Connection Handlers (HTTP/1.1, h2c, TLS ALPN h2/h1)
-// =========================================================================
-
-priv fn reason_phrase(status: u16) -> str {
-    if status == 200u16 { "OK" }
-    else if status == 201u16 { "Created" }
-    else if status == 202u16 { "Accepted" }
-    else if status == 204u16 { "No Content" }
-    else if status == 301u16 { "Moved Permanently" }
-    else if status == 302u16 { "Found" }
-    else if status == 304u16 { "Not Modified" }
-    else if status == 400u16 { "Bad Request" }
-    else if status == 401u16 { "Unauthorized" }
-    else if status == 403u16 { "Forbidden" }
-    else if status == 404u16 { "Not Found" }
-    else if status == 405u16 { "Method Not Allowed" }
-    else if status == 408u16 { "Request Timeout" }
-    else if status == 413u16 { "Content Too Large" }
-    else if status == 429u16 { "Too Many Requests" }
-    else if status == 500u16 { "Internal Server Error" }
-    else if status == 502u16 { "Bad Gateway" }
-    else if status == 503u16 { "Service Unavailable" }
-    else if status == 504u16 { "Gateway Timeout" }
-    else { "OK" }
-}
-
-pub fn write_gateway_response_h1(mut tx: std.bytes.Bytes, resp: GatewayResponse, close: bool) {
-    tx.push_str("HTTP/1.1 ${resp.status} ${reason_phrase(resp.status)}\r\n")
-    let has_cl: bool = false
-    let i: u64 = 0u64
-    while i < resp.headers.len() {
-        let nm: str = resp.headers[i].name.clone()
-        let vl: str = resp.headers[i].value.clone()
-        i += 1u64
-        if eq_ci(nm.clone(), HDR_CONTENT_LENGTH) { has_cl = true }
-        if !eq_ci(nm.clone(), HDR_CONNECTION) && !eq_ci(nm.clone(), HDR_TRANSFER_ENCODING) {
-            tx.push_str("$nm: $vl\r\n")
-        }
-    }
-    let no_body_st: bool = resp.status == 204u16 || resp.status == 304u16 || (resp.status >= 100u16 && resp.status < 200u16)
-    if !has_cl && !no_body_st {
-        tx.push_str("content-length: ${resp.body.len()}\r\n")
-    }
-    if close {
-        tx.push_str("connection: close\r\n")
-    } else {
-        tx.push_str("connection: keep-alive\r\n")
-    }
-    tx.push_str("\r\n")
-    if !no_body_st && resp.body.len() > 0u64 {
-        tx.push_bytes(resp.body.view_of())
-    }
-}
-
-priv fn gateway_response_to_h2_message(resp: GatewayResponse) -> http.H2Message {
-    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(resp.headers.len() + 2u64)
-    fields.push(http.H2Field { name: std.bytes.of_str(":status"), value: std.bytes.of_str("${resp.status}"), never_index: false })
-    let has_cl: bool = false
-    let i: u64 = 0u64
-    while i < resp.headers.len() {
-        let nm: str = to_ascii_lower(resp.headers[i].name.clone())
-        let vl: str = resp.headers[i].value.clone()
-        i += 1u64
-        if nm == HDR_CONTENT_LENGTH { has_cl = true }
-        if nm == HDR_CONNECTION || nm == HDR_KEEP_ALIVE || nm == HDR_TRANSFER_ENCODING || nm == HDR_UPGRADE || nm == HDR_PROXY_AUTHENTICATE || nm == HDR_PROXY_AUTHORIZATION {
-            continue
-        }
-        fields.push(http.H2Field { name: std.bytes.of_str(nm), value: std.bytes.of_str(vl), never_index: false })
-    }
-    if !has_cl && resp.status != 204u16 && resp.status != 304u16 {
-        fields.push(http.H2Field { name: std.bytes.of_str("content-length"), value: std.bytes.of_str("${resp.body.len()}"), never_index: false })
-    }
-    http.H2Message { headers: fields, body: resp.body.clone(), trailers: Vec.new() }
-}
-
-priv fn split_path_and_query_str(target: str) -> (str, Option<str>) {
-    match find_byte_from(target.clone(), 63u8, 0u64) {
-        .Some(q) => {
-            let p: str = target[0u64..q]
-            let qs: str = target[(q + 1u64)..target.len()]
-            (if p.len() == 0u64 { "/" } else { p.clone() }, Option.Some(qs.clone()))
-        },
-        .None => (if target.len() == 0u64 { "/" } else { target.clone() }, Option.None),
-    }
-}
-
-priv fn h2_message_to_inbound(msg: http.H2Message) -> InboundRequest {
-    let method: str = "GET"
-    let raw_path: str = "/"
-    let headers: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(msg.headers.len())
-    let i: u64 = 0u64
-    while i < msg.headers.len() {
-        let nm: str = std.text.from_utf8_lossy(msg.headers[i].name.view_of())
-        let vl: str = std.text.from_utf8_lossy(msg.headers[i].value.view_of())
-        i += 1u64
-        if nm == ":method" {
-            method = to_ascii_upper(vl)
-        } else if nm == ":path" {
-            raw_path = vl
-        } else if nm == ":authority" {
-            headers_set(mut headers, HDR_HOST, vl)
-        } else if !nm.starts_with(":") {
-            headers.push(HeaderPair { name: to_ascii_lower(nm), value: vl })
-        }
-    }
-    let (path, query) = split_path_and_query_str(raw_path)
-    InboundRequest { method, path, query, headers, body: msg.body.clone() }
-}
-
-priv fn parse_raw_header_lines(raw: [u8]) -> Vec<HeaderPair> {
-    let s: str = std.text.from_utf8_lossy(raw)
-    let lines: Vec<str> = split_byte(s, 10u8)
-    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(lines.len())
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let line: str = trim_ascii(lines[i].clone())
-        i += 1u64
-        if line.len() == 0u64 { continue }
-        let .Some(colon) = find_byte_from(line.clone(), 58u8, 0u64) else { continue }
-        let nm: str = to_ascii_lower(trim_ascii(line[0u64..colon].clone()))
-        let vl: str = trim_ascii(line[(colon + 1u64)..line.len()].clone())
-        out.push(HeaderPair { name: nm, value: vl })
-    }
-    out
-}
-
-priv enum H1ParseStep {
-    More,
-    Refused { status: u16 },
-    Ready { req: InboundRequest, consumed: u64, keep_alive: bool },
-}
-
-priv fn try_parse_h1_request(rx: [u8], max_body_bytes: u64) -> H1ParseStep {
-    let limits: http.ConnLimits = http.ConnLimits {
-        max_head: 16384u64,
-        max_headers: 64u64,
-        max_body: max_body_bytes,
-    }
-    let scan: u64 = 0u64
-    match http.next_head(rx, mut scan, limits) {
-        http.HeadStep.More => H1ParseStep.More,
-        http.HeadStep.Refused { status, .. } => H1ParseStep.Refused { status: if status > 0u16 { status } else { 400u16 } },
-        http.HeadStep.Whole { head, end } => {
-            let method: str = http.method_name(head.method)
-            let target: str = http.target(rx, head)
-            let (path, query) = split_path_and_query_str(target)
-            let hstart: u64 = head.headers.off.to_u64()
-            let hend: u64 = hstart + head.headers.len.to_u64()
-            let headers: Vec<HeaderPair> = if hstart <= hend && hend <= rx.len() {
-                parse_raw_header_lines(rx[hstart..hend])
-            } else {
-                Vec.new()
-            }
-            if head.chunked {
-                let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
-                let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
-                let c_res: Result<u64, u16> = try {
-                    Result.Ok(dec.feed(rx[end..rx.len()], mut decoded)?)
-                } catch {
-                    _ => Result.Err(400u16),
-                }
-                match c_res {
-                    Result.Err(st) => H1ParseStep.Refused { status: st },
-                    Result.Ok(used) => {
-                        if decoded.len() > max_body_bytes {
-                            return H1ParseStep.Refused { status: 413u16 }
-                        }
-                        if !dec.is_done() {
-                            return H1ParseStep.More
-                        }
-                        let body: Vec<u8> = decoded.view_of().to_vec()
-                        H1ParseStep.Ready {
-                            req: InboundRequest { method, path, query, headers, body },
-                            consumed: end + used,
-                            keep_alive: head.keep_alive,
-                        }
-                    },
-                }
-            } else {
-                if head.content_length > max_body_bytes {
-                    return H1ParseStep.Refused { status: 413u16 }
-                }
-                if rx.len() - end < head.content_length {
-                    return H1ParseStep.More
-                }
-                let bend: u64 = end + head.content_length
-                let body: Vec<u8> = if end < bend { rx[end..bend].to_vec() } else { Vec.new() }
-                H1ParseStep.Ready {
-                    req: InboundRequest { method, path, query, headers, body },
-                    consumed: bend,
-                    keep_alive: head.keep_alive,
-                }
-            }
-        },
-    }
-}
-
-priv fn starts_with_h2_preface(buf: [u8]) -> bool {
-    let pref: [u8; 24] = [
-        80u8, 82u8, 73u8, 32u8, 42u8, 32u8, 72u8, 84u8, 84u8, 80u8, 47u8, 50u8,
-        46u8, 48u8, 13u8, 10u8, 13u8, 10u8, 83u8, 77u8, 13u8, 10u8, 13u8, 10u8,
-    ]
-    if buf.len() < 24u64 { return false }
-    let i: u64 = 0u64
-    while i < 24u64 {
-        if buf[i] != pref[i] { return false }
-        i += 1u64
-    }
-    true
-}
-
-priv fn serve_clear_connection(
-    move fd: std.os.Fd,
-    state: std.sync.Shared<GatewayState>,
-    remote_ip: str,
-    stripe: u64,
-    is_admin: bool,
-    header_timeout_secs: u64,
-    max_body_bytes: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
-    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; () } catch { _ => () }
-    let raw_fd: i32 = std.os.into_raw(move fd)
-    defer {
-        let cf: std.os.Fd = std.os.from_raw(raw_fd)
-        std.sys.Net.close_quiet(move cf)
-    }
-
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let h2_mode: bool = false
-    let h2_conn_opt: Option<http.H2Conn> = Option.None
-    let h2_at: u64 = 0u64
-    let read_tmo_ms: u64 = std.num.max<u64>(header_timeout_secs, 1u64) * 1000u64
-
-    loop {
-        let is_draining: bool = std.sync.Shared.with<GatewayState, bool>(state, |st: GatewayState| -> bool {
-            st.draining.load(std.sync.Ordering.Relaxed)
-        })
-        if is_draining && rx.len() == 0u64 { break }
-
-        // Detect inbound cleartext HTTP/2 (h2c prior knowledge) on first bytes of public connections
-        if !is_admin && !h2_mode && rx.len() >= 24u64 && starts_with_h2_preface(rx.view_of()) {
-            h2_mode = true
-            let h2cfg: http.H2Config = http.H2Config {
-                max_streams: 256u32,
-                max_body: max_body_bytes,
-                max_send_body: 32u64 * 1024u64 * 1024u64,
-                max_buffered: 32u64 * 1024u64 * 1024u64,
-                max_send_buffered: 32u64 * 1024u64 * 1024u64,
-                initial_stream_window: 1024u32 * 1024u32,
-                connection_window: 4096u32 * 1024u32,
-            }
-            tx.clear()
-            let c: http.H2Conn = http.H2Conn.open(http.H2Role.Server, h2cfg, mut tx)
-            h2_conn_opt = Option.Some(move c)
-            h2_at = 0u64
-            if tx.len() > 0u64 {
-                let fdl: u64 = monotonic_ns() + 10_000_000_000u64
-                let ok: bool = try { send_all_deadline_srv(raw_fd, tx, fdl)?; true } catch { _ => false }
-                if !ok { break }
-                tx.clear()
-            }
-        }
-
-        if h2_mode {
-            let processed_any: bool = false
-            let fatal: bool = false
-            let cur_h2: Option<http.H2Conn> = move h2_conn_opt
-            h2_conn_opt = Option.None
-            if move cur_h2 is .Some(c) {
-                loop {
-                    let ev_res: Result<Option<http.H2Event>, bool> = try {
-                        Result.Ok(c.receive(rx.view_of(), mut h2_at, mut tx)?)
-                    } catch {
-                        _ => Result.Err(true),
-                    }
-                    if tx.len() > 0u64 {
-                        let fdl: u64 = monotonic_ns() + 10_000_000_000u64
-                        let ok: bool = try { send_all_deadline_srv(raw_fd, tx, fdl)?; true } catch { _ => false }
-                        tx.clear()
-                        if !ok { fatal = true; break }
-                    }
-                    match ev_res {
-                        Result.Err(_) => { fatal = true; break },
-                        Result.Ok(.None) => break,
-                        Result.Ok(.Some(http.H2Event.Message { stream, message })) => {
-                            processed_any = true
-                            let inbound: InboundRequest = h2_message_to_inbound(message)
-                            let resp: GatewayResponse = std.sync.Shared.with<GatewayState, GatewayResponse>(
-                                state,
-                                |st: GatewayState| -> GatewayResponse {
-                                    handle_public_request(st, inbound, remote_ip.clone(), false, stripe)
-                                },
-                            )
-                            let h2_reply: http.H2Message = gateway_response_to_h2_message(resp)
-                            let ok_r: bool = try { c.respond(stream, move h2_reply, mut tx)?; true } catch { _ => false }
-                            if !ok_r { fatal = true; break }
-                            if tx.len() > 0u64 {
-                                let fdl: u64 = monotonic_ns() + 10_000_000_000u64
-                                let ok_s: bool = try { send_all_deadline_srv(raw_fd, tx, fdl)?; true } catch { _ => false }
-                                tx.clear()
-                                if !ok_s { fatal = true; break }
-                            }
-                        },
-                        Result.Ok(.Some(http.H2Event.GoAway { .. })) => { fatal = true; break },
-                        Result.Ok(.Some(_)) => { processed_any = true },
-                    }
-                }
-                h2_conn_opt = Option.Some(move c)
-            }
-            if fatal { break }
-            if h2_at > 0u64 && h2_at == rx.len() {
-                rx.clear()
-                h2_at = 0u64
-            } else if h2_at > 65536u64 {
-                let tail: Vec<u8> = rx.view_of()[h2_at..rx.len()].to_vec()
-                rx.clear()
-                rx.push_bytes(tail.view_of())
-                h2_at = 0u64
-            }
-            if processed_any { continue }
-        } else if rx.len() > 0u64 {
-            // Try parsing an HTTP/1.1 request (Content-Length or chunked)
-            match try_parse_h1_request(rx.view_of(), max_body_bytes) {
-                H1ParseStep.Ready { req: inbound, consumed, keep_alive: req_ka } => {
-                    let keep_alive: bool = req_ka && !is_draining
-                    if consumed >= rx.len() {
-                        rx.clear()
-                    } else {
-                        let rem: Vec<u8> = rx.view_of()[consumed..rx.len()].to_vec()
-                        rx.clear()
-                        rx.push_bytes(rem.view_of())
-                    }
-                    let resp: GatewayResponse = std.sync.Shared.with<GatewayState, GatewayResponse>(
-                        state,
-                        |st: GatewayState| -> GatewayResponse {
-                            if is_admin {
-                                handle_admin_request(st, inbound)
-                            } else {
-                                handle_public_request(st, inbound, remote_ip.clone(), false, stripe)
-                            }
-                        },
-                    )
-                    tx.clear()
-                    write_gateway_response_h1(mut tx, resp, !keep_alive)
-                    let fdl: u64 = monotonic_ns() + 15_000_000_000u64
-                    let ok_s: bool = try { send_all_deadline_srv(raw_fd, tx, fdl)?; true } catch { _ => false }
-                    if !ok_s || !keep_alive { break }
-                    continue
-                },
-                H1ParseStep.Refused { status } => {
-                    if status == 413u16 {
-                        std.sync.Shared.with<GatewayState, ()>(state, |st: GatewayState| {
-                            let _ = st.counters.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                        })
-                    }
-                    let err_code: str = if status == 413u16 { "payload_too_large" } else { "bad_request" }
-                    let err_msg: str = if status == 413u16 { "Request body exceeds gateway limit" } else { "Invalid HTTP request" }
-                    let resp: GatewayResponse = json_error_response(status, err_code, err_msg, "x-request-id", "")
-                    tx.clear()
-                    write_gateway_response_h1(mut tx, resp, true)
-                    let _ = try { send_all_deadline_srv(raw_fd, tx, monotonic_ns() + 2_000_000_000u64)?; () } catch { _ => () }
-                    break
-                },
-                H1ParseStep.More => (),
-            }
-        }
-
-        // Wait for more bytes from client with read timeout
-        let rdl: u64 = monotonic_ns() + read_tmo_ms * 1_000_000u64
-        let n_res: i64 = recv_some_srv(raw_fd, mut rx, 16384u64, rdl)
-        if n_res <= 0i64 { break }
-    }
-}
-
-priv fn send_all_deadline_srv(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
-{
-    let total: u64 = data.len()
-    let sent: u64 = 0u64
-    while sent < total {
-        if std.sys.Clock.now() >= deadline_ns {
-            fail std.sys.io(std.sys.IoKind.TimedOut, "write timeout")
-        }
-        let f: std.os.Fd = std.os.from_raw(raw_fd)
-        let n_res: i64 = try {
-            std.sys.Net.send_from(f, data, sent)?.to_i64()
-        } catch {
-            err => {
-                match err.kind {
-                    std.sys.IoKind.WouldBlock => -2i64,
-                    std.sys.IoKind.Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 },
-                    _ => -1i64,
-                }
-            },
-        }
-        let _ = std.os.into_raw(move f)
-        if n_res > 0i64 {
-            sent += n_res.to_u64()
-        } else if n_res == -2i64 {
-            let rem_ns: u64 = if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 1u64 }
-            let poller: std.sys.Poller = std.sys.Poll.open()?
-            defer { let _ = std.sys.Poll.close(mut poller) ?? () }
-            std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
-            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
-            let nw: u64 = std.sys.Poll.wait(mut poller, mut evs, Option.Some(rem_ns))?
-            if nw == 0u64 { fail std.sys.io(std.sys.IoKind.TimedOut, "write timeout") }
-        } else {
-            fail std.sys.io(std.sys.IoKind.BrokenPipe, "write error")
-        }
-    }
-}
-
-priv fn recv_some_srv(raw_fd: i32, mut rx: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64) -> i64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    loop {
-        let now: u64 = std.sys.Clock.now()
-        if now >= deadline_ns { return -1i64 }
-        let f: std.os.Fd = std.os.from_raw(raw_fd)
-        let n_res: i64 = try {
-            std.sys.Net.recv_upto(f, mut rx, max_bytes)?.to_i64()
-        } catch {
-            err => match err.kind {
-                std.sys.IoKind.WouldBlock => -2i64,
-                std.sys.IoKind.Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 },
-                _ => -1i64,
-            },
-        }
-        let _ = std.os.into_raw(move f)
-        if n_res >= 0i64 { return n_res }
-        if n_res == -2i64 {
-            let rem_ns: u64 = std.num.min<u64>(deadline_ns - now, 250_000_000u64)
-            let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return -1i64 }
-            let reg_ok: bool = try {
-                std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-                true
-            } catch {
-                _ => false,
-            }
-            if !reg_ok {
-                let _ = std.sys.Poll.close(mut poller) ?? ()
-                return -1i64
-            }
-            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
-            let _ = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(rem_ns))?; () } catch { _ => () }
-            let _ = std.sys.Poll.close(mut poller) ?? ()
-            continue
-        }
-        return -1i64
-    }
-}
-
-priv fn poll_tls_fd(fd: std.os.BorrowedFd, want_write: bool, timeout_ns: u64) -> bool
-    needs { std.sys.Poll }
-{
-    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return false }
-    let interest: std.sys.Interest = if want_write {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
-    }
-    let ok: bool = try {
-        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)?
-        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
-        let _ = std.sys.Poll.wait(mut poller, mut evs, Option.Some(timeout_ns))?
-        true
-    } catch {
-        _ => false,
-    }
-    let _ = std.sys.Poll.close(mut poller) ?? ()
-    ok
-}
-
-priv fn tls_stream_send_all(move stream: tls.io.Stream, data: [u8], deadline_ns: u64) -> (tls.io.Stream, bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    if data.len() == 0u64 { return (move stream, true) }
-    let (s, fl) = stream.write(data)
-    match move fl {
-        tls.io.Flow.Failed { .. } | tls.io.Flow.Ended => return (move s, false),
-        _ => (),
-    }
-    while s.wants_write() {
-        if std.sys.Clock.now() >= deadline_ns { return (move s, false) }
-        match s.flush() {
-            tls.io.Flush.Done => break,
-            tls.io.Flush.Failed { .. } => return (move s, false),
-            tls.io.Flush.Pending => {
-                let rem: u64 = std.num.min<u64>(deadline_ns - std.sys.Clock.now(), 200_000_000u64)
-                let _ = poll_tls_fd(s.borrow_fd(), true, rem)
-            },
-        }
-    }
-    (move s, true)
-}
-
-priv fn serve_tls_connection(
-    move fd: std.os.Fd,
-    tls_srv: tls.TlsServer,
-    state: std.sync.Shared<GatewayState>,
-    remote_ip: str,
-    stripe: u64,
-    header_timeout_secs: u64,
-    max_body_bytes: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
-    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; () } catch { _ => () }
-    let seed_vec: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch {
-        _ => {
-            std.sys.Net.close_quiet(move fd)
-            return
-        },
-    }
-    if seed_vec.len() < 32u64 {
-        std.sys.Net.close_quiet(move fd)
-        return
-    }
-    let seed: [u8; 32] = [0u8; 32]
-    let si: u64 = 0u64
-    while si < 32u64 {
-        seed[si] = seed_vec[si]
-        si += 1u64
-    }
-    std.crypto.Wipe.wipe_in_place(mut seed_vec)
-    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(tls_srv, move fd, seed)
-    let hs_deadline: u64 = monotonic_ns() + 10_000_000_000u64
-    let stream_opt: Option<tls.io.Stream> = loop {
-        if std.sys.Clock.now() >= hs_deadline {
-            hs.close()
-            break Option.None
-        }
-        let step_res: Result<tls.io.Drive, bool> = try {
-            Result.Ok(hs.advance()?)
-        } catch {
-            _ => Result.Err(true),
-        }
-        match move step_res {
-            Result.Err(_) => break Option.None,
-            Result.Ok(tls.io.Drive.Open { stream }) => {
-                break Option.Some(move stream)
-            },
-            Result.Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
-                let want_w: bool = next_hs.wants_write()
-                let rem: u64 = std.num.min<u64>(hs_deadline - std.sys.Clock.now(), 200_000_000u64)
-                let _ = poll_tls_fd(next_hs.borrow_fd(), want_w, rem)
-                hs = move next_hs
-            },
-        }
-    }
-
-    let .Some(stream) = move stream_opt else { return }
-    let is_h2: bool = stream.alpn() == Option.Some("h2")
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let read_tmo_ms: u64 = std.num.max<u64>(header_timeout_secs, 1u64) * 1000u64
-
-    if is_h2 {
-        let h2cfg: http.H2Config = http.H2Config {
-            max_streams: 256u32,
-            max_body: max_body_bytes,
-            max_send_body: 32u64 * 1024u64 * 1024u64,
-            max_buffered: 32u64 * 1024u64 * 1024u64,
-            max_send_buffered: 32u64 * 1024u64 * 1024u64,
-            initial_stream_window: 1024u32 * 1024u32,
-            connection_window: 4096u32 * 1024u32,
-        }
-        let c: http.H2Conn = http.H2Conn.open(http.H2Role.Server, h2cfg, mut tx)
-        if tx.len() > 0u64 {
-            let (s2, ok) = tls_stream_send_all(move stream, tx.view_of(), monotonic_ns() + 10_000_000_000u64)
-            stream = move s2
-            tx.clear()
-            if !ok { stream.close(); return }
-        }
-        let h2_at: u64 = 0u64
-        loop {
-            let is_draining: bool = std.sync.Shared.with<GatewayState, bool>(state, |st: GatewayState| -> bool {
-                st.draining.load(std.sync.Ordering.Relaxed)
-            })
-            if is_draining && rx.len() == 0u64 { break }
-            let fatal: bool = false
-            let processed: bool = false
-            loop {
-                let ev_res: Result<Option<http.H2Event>, bool> = try {
-                    Result.Ok(c.receive(rx.view_of(), mut h2_at, mut tx)?)
-                } catch {
-                    _ => Result.Err(true),
-                }
-                if tx.len() > 0u64 {
-                    let (s2, ok) = tls_stream_send_all(move stream, tx.view_of(), monotonic_ns() + 10_000_000_000u64)
-                    stream = move s2
-                    tx.clear()
-                    if !ok { fatal = true; break }
-                }
-                match ev_res {
-                    Result.Err(_) => { fatal = true; break },
-                    Result.Ok(.None) => break,
-                    Result.Ok(.Some(http.H2Event.Message { stream: sid, message })) => {
-                        processed = true
-                        let inbound: InboundRequest = h2_message_to_inbound(message)
-                        let resp: GatewayResponse = std.sync.Shared.with<GatewayState, GatewayResponse>(
-                            state,
-                            |st: GatewayState| -> GatewayResponse {
-                                handle_public_request(st, inbound, remote_ip.clone(), true, stripe)
-                            },
-                        )
-                        let h2_reply: http.H2Message = gateway_response_to_h2_message(resp)
-                        let ok_r: bool = try { c.respond(sid, move h2_reply, mut tx)?; true } catch { _ => false }
-                        if !ok_r { fatal = true; break }
-                        if tx.len() > 0u64 {
-                            let (s2, ok) = tls_stream_send_all(move stream, tx.view_of(), monotonic_ns() + 10_000_000_000u64)
-                            stream = move s2
-                            tx.clear()
-                            if !ok { fatal = true; break }
-                        }
-                    },
-                    Result.Ok(.Some(http.H2Event.GoAway { .. })) => { fatal = true; break },
-                    Result.Ok(.Some(_)) => { processed = true },
-                }
-            }
-            if fatal { break }
-            if h2_at > 0u64 && h2_at == rx.len() { rx.clear(); h2_at = 0u64 }
-            else if h2_at > 65536u64 {
-                let tail: Vec<u8> = rx.view_of()[h2_at..rx.len()].to_vec()
-                rx.clear(); rx.push_bytes(tail.view_of()); h2_at = 0u64
-            }
-            if processed { continue }
-
-            let rdl: u64 = monotonic_ns() + read_tmo_ms * 1_000_000u64
-            let got_more: bool = false
-            loop {
-                if std.sys.Clock.now() >= rdl { break }
-                let (s2, fl) = stream.read(mut rx)
-                stream = move s2
-                match move fl {
-                    tls.io.Flow.Moved { .. } => { got_more = true; break },
-                    tls.io.Flow.Blocked => {
-                        let rem: u64 = std.num.min<u64>(rdl - std.sys.Clock.now(), 200_000_000u64)
-                        let _ = poll_tls_fd(stream.borrow_fd(), stream.wants_write(), rem)
-                    },
-                    tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break,
-                }
-            }
-            if !got_more { break }
-        }
-    } else {
-        // TLS HTTP/1.1 keep-alive loop
-        loop {
-            let is_draining: bool = std.sync.Shared.with<GatewayState, bool>(state, |st: GatewayState| -> bool {
-                st.draining.load(std.sync.Ordering.Relaxed)
-            })
-            if is_draining && rx.len() == 0u64 { break }
-
-            if rx.len() > 0u64 {
-                match try_parse_h1_request(rx.view_of(), max_body_bytes) {
-                    H1ParseStep.Ready { req: inbound, consumed, keep_alive: req_ka } => {
-                        let keep_alive: bool = req_ka && !is_draining
-                        if consumed >= rx.len() { rx.clear() } else {
-                            let rem: Vec<u8> = rx.view_of()[consumed..rx.len()].to_vec()
-                            rx.clear(); rx.push_bytes(rem.view_of())
-                        }
-                        let resp: GatewayResponse = std.sync.Shared.with<GatewayState, GatewayResponse>(
-                            state,
-                            |st: GatewayState| -> GatewayResponse {
-                                handle_public_request(st, inbound, remote_ip.clone(), true, stripe)
-                            },
-                        )
-                        tx.clear()
-                        write_gateway_response_h1(mut tx, resp, !keep_alive)
-                        let (s2, ok) = tls_stream_send_all(move stream, tx.view_of(), monotonic_ns() + 15_000_000_000u64)
-                        stream = move s2
-                        if !ok || !keep_alive { break }
-                        continue
-                    },
-                    H1ParseStep.Refused { status } => {
-                        if status == 413u16 {
-                            std.sync.Shared.with<GatewayState, ()>(state, |st: GatewayState| {
-                                let _ = st.counters.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                            })
-                        }
-                        let err_code: str = if status == 413u16 { "payload_too_large" } else { "bad_request" }
-                        let err_msg: str = if status == 413u16 { "Request body exceeds gateway limit" } else { "Invalid HTTP request" }
-                        let resp: GatewayResponse = json_error_response(status, err_code, err_msg, "x-request-id", "")
-                        tx.clear()
-                        write_gateway_response_h1(mut tx, resp, true)
-                        let (s2, _) = tls_stream_send_all(move stream, tx.view_of(), monotonic_ns() + 2_000_000_000u64)
-                        stream = move s2
-                        break
-                    },
-                    H1ParseStep.More => (),
-                }
-            }
-
-            let rdl: u64 = monotonic_ns() + read_tmo_ms * 1_000_000u64
-            let got_more: bool = false
-            loop {
-                if std.sys.Clock.now() >= rdl { break }
-                let (s2, fl) = stream.read(mut rx)
-                stream = move s2
-                match move fl {
-                    tls.io.Flow.Moved { .. } => { got_more = true; break },
-                    tls.io.Flow.Blocked => {
-                        let rem: u64 = std.num.min<u64>(rdl - std.sys.Clock.now(), 200_000_000u64)
-                        let _ = poll_tls_fd(stream.borrow_fd(), stream.wants_write(), rem)
-                    },
-                    tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break,
-                }
-            }
-            if !got_more { break }
-        }
-    }
-
-    let w_close: tls.io.Wire = stream.close_notify()
-    let _ = w_close.flush()
-    w_close.close()
-}
-
-// =========================================================================
 // Background Control-Plane Tasks (Health Probes, Oxide Stats, DNS, Redis Pub/Sub)
 // =========================================================================
 
@@ -1185,6 +444,12 @@ priv fn run_control_plane_loop(
                     if cl.dns_refresh_secs > 0u64 && now_ms >= last_dns_ms[ui] + cl.dns_refresh_secs * 1000u64 {
                         last_dns_ms[ui] = now_ms
                         cluster_refresh_dns(cl)
+                    }
+                    // Fixed hostnames: re-resolved every 10 s, or at once when a dial failed.
+                    if cl.dns_refresh_secs == 0u64 {
+                        let due: bool = now_ms >= last_dns_ms[ui] + 10_000u64
+                        if due { last_dns_ms[ui] = now_ms }
+                        cluster_resolve_nodes(cl, !due)
                     }
                     // 2. Active /healthz & OxidePHP /_oxide/stats probes
                     if cl.health_check is .Some(hc) {
@@ -1360,142 +625,7 @@ pub fn bind_tcp_listener(addr: u32, port: u16, reuse_port: bool, backlog: i32) -
     move fd
 }
 
-priv fn run_accept_loop(
-    move lfd: std.os.Fd,
-    state: std.sync.Shared<GatewayState>,
-    shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    tls_pem: Option<LoadedTlsPem>,
-    worker_id: u64,
-    is_admin: bool,
-    max_conns: u64,
-    header_timeout_secs: u64,
-    max_body_bytes: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
-    let raw_lfd: i32 = std.os.into_raw(move lfd)
-    defer {
-        let f: std.os.Fd = std.os.from_raw(raw_lfd)
-        std.sys.Net.close_quiet(move f)
-    }
-
-    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
-    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
-    let _ = try {
-        std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-        ()
-    } catch {
-        _ => return,
-    }
-
-    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(256u64)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
-    let pool_size: u64 = if is_admin { 4u64 } else { std.num.min<u64>(max_conns, 32u64) }
-
-    scope {
-        let conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let w: u64 = 0u64
-        while w < pool_size {
-            let wid: u64 = w
-            w += 1u64
-            conn_tasks.push_linear(fork {
-                let s_ref: std.sync.Shared<GatewayState> = state.share()
-                defer release_gateway_state(move s_ref)
-                let local_seq: u64 = 0u64
-                loop {
-                    match conn_ch.recv_timeout(200_000_000u64) {
-                        .Ok(client_fd) => {
-                            local_seq += 1u64
-                            let stripe: u64 = (worker_id * 37u64) ^ wid ^ local_seq
-                            std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| {
-                                let _ = st.active_connections.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                            })
-                            defer {
-                                std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| {
-                                    let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
-                                })
-                            }
-                            if !is_admin && tls_pem is .Some(pem) {
-                                let ts_opt: Option<tls.TlsServer> = try {
-                                    Option.Some(build_tls_server_from_pem(pem.cert_bytes.view_of(), pem.key_bytes.view_of())?)
-                                } catch {
-                                    _ => Option.None,
-                                }
-                                match move ts_opt {
-                                    .Some(ts) => {
-                                        serve_tls_connection(move client_fd, ts, s_ref, "127.0.0.1", stripe, header_timeout_secs, max_body_bytes)
-                                        ts.close()
-                                    },
-                                    .None => std.sys.Net.close_quiet(move client_fd),
-                                }
-                            } else {
-                                serve_clear_connection(
-                                    move client_fd,
-                                    s_ref,
-                                    "127.0.0.1",
-                                    stripe,
-                                    is_admin,
-                                    header_timeout_secs,
-                                    max_body_bytes,
-                                )
-                            }
-                        },
-                        .Err(std.sync.RecvTimeoutError.Timeout) => {
-                            if conn_ch.is_closed() { break }
-                        },
-                        .Err(std.sync.RecvTimeoutError.Closed) => break,
-                    }
-                }
-            })
-        }
-
-        loop {
-            let stop: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(shutdown_flag, |a: std.sync.Atomic<bool>| -> bool {
-                a.load(std.sync.Ordering.Acquire)
-            })
-            if stop { break }
-
-            let n_ev: u64 = try {
-                std.sys.Poll.wait(mut poller, mut events, Option.Some(100_000_000u64))?
-            } catch {
-                _ => 0u64,
-            }
-            if n_ev == 0u64 { continue }
-
-            loop {
-                let lf: std.os.Fd = std.os.from_raw(raw_lfd)
-                let acc: Option<std.os.Fd> = try {
-                    Option.Some(std.sys.Net.accept_nonblocking(lf)?)
-                } catch {
-                    _ => Option.None,
-                }
-                let _ = std.os.into_raw(move lf)
-                let .Some(cfd) = move acc else { break }
-
-                let cur_active: u64 = std.sync.Shared.with<GatewayState, u64>(state, |st: GatewayState| -> u64 {
-                    st.active_connections.value.load(std.sync.Ordering.Relaxed)
-                })
-                if cur_active >= max_conns {
-                    std.sys.Net.close_quiet(move cfd)
-                    continue
-                }
-
-                if conn_ch.try_send(move cfd) is .Err(e) {
-                    match move e {
-                        .Full { item } => std.sys.Net.close_quiet(move item),
-                        .Closed { item } => std.sys.Net.close_quiet(move item),
-                    }
-                    continue
-                }
-            }
-        }
-
-        conn_ch.close()
-        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move conn_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
-            let _ = std.tasks.Task.join_ok(move t)
-        })
-    }
-
-    conn_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
-}
+const OFFLOAD_WORKERS: u64 = 4u64
 
 /// Runs the gateway with pre-bound public and optional admin listeners until `shutdown_flag` is set.
 pub fn serve_gateway_with_listeners(
@@ -1504,7 +634,7 @@ pub fn serve_gateway_with_listeners(
     move admin_listener: Option<std.os.Fd>,
     shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     install_signals: bool,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { ConfigError } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, std.os.Libc } fails { ConfigError } {
     let snap_shared: std.sync.Shared<RuntimeSnapshot> = std.sync.Shared.with<GatewayState, std.sync.Shared<RuntimeSnapshot>>(
         state,
         |st: GatewayState| -> std.sync.Shared<RuntimeSnapshot> { gateway_load_snapshot(st) },
@@ -1590,7 +720,11 @@ pub fn serve_gateway_with_listeners(
         }
     }
 
-    let per_worker_conns: u64 = std.num.max<u64>(srv_cfg.max_connections / std.num.max<u64>(n_pub, 1u64), 64u64)
+    // Work that would block an event loop (Redis, JWKS) runs on these threads instead.
+    let job_ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4096u64)
+    let done_shards: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+    let n_shards: u64 = n_pub + (if has_admin { 1u64 } else { 0u64 })
+    let drain_ms: u64 = srv_cfg.drain_timeout_secs * 1000u64
 
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -1602,14 +736,16 @@ pub fn serve_gateway_with_listeners(
                 defer release_gateway_state(move s_ref)
                 let sf_ref: std.sync.Shared<std.sync.Atomic<bool>> = shutdown_flag.share()
                 defer sf_ref.release()
+                let stop_at_ms: u64 = 0u64
                 if sig_ch.try_recv() is .Ok(w) {
                     loop {
                         let stop: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(sf_ref, |a: std.sync.Atomic<bool>| -> bool {
                             a.load(std.sync.Ordering.Acquire)
                         })
-                        if stop { break }
+                        let finished: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(done_shards, |n: std.sync.Atomic<u64>| -> bool { n.load(std.sync.Ordering.Acquire) >= n_shards })
+                        if stop && finished { break }
                         let sig_opt: Option<std.sys.Signal> = try {
-                            std.sys.Signals.wait(w, Option.Some(200_000_000u64))?
+                            std.sys.Signals.wait(w, Option.Some(50_000_000u64))?
                         } catch {
                             _ => Option.None,
                         }
@@ -1621,15 +757,23 @@ pub fn serve_gateway_with_listeners(
                                     }
                                 })
                             } else {
-                                log_info(log_json, "Shutdown signal received; flipping /healthz to 503 and draining")
                                 std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| {
-                                    st.draining.store(true, std.sync.Ordering.Release)
+                                    if stop_at_ms > 0u64 {
+                                        log_warn(log_json, "Second shutdown signal: closing running requests")
+                                        st.abort.store(true, std.sync.Ordering.Release)
+                                    } else {
+                                        log_info(log_json, "Shutdown signal received; /healthz answers 503, draining")
+                                        st.draining.store(true, std.sync.Ordering.Release)
+                                    }
                                 })
-                                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(sf_ref, |a: std.sync.Atomic<bool>| {
-                                    a.store(true, std.sync.Ordering.Release)
-                                })
-                                break
+                                if stop_at_ms == 0u64 { stop_at_ms = monotonic_ms() + srv_cfg.drain_grace_secs * 1000u64 } else { stop_at_ms = 1u64 }
                             }
+                        }
+                        if stop_at_ms > 0u64 && !stop && monotonic_ms() >= stop_at_ms {
+                            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(sf_ref, |a: std.sync.Atomic<bool>| {
+                                a.store(true, std.sync.Ordering.Release)
+                            })
+                            std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| { hub_wake_all(st.hub) })
                         }
                     }
                     let _ = try { std.sys.Signals.close(move w)?; () } catch { _ => () }
@@ -1660,42 +804,46 @@ pub fn serve_gateway_with_listeners(
             })
         }
 
-        // 4. Isolated admin HTTP listener
-        if has_admin {
+        // 4. Offload workers
+        let oi: u64 = 0u64
+        while oi < OFFLOAD_WORKERS {
+            oi += 1u64
             tasks.push_linear(fork {
                 let s_ref: std.sync.Shared<GatewayState> = state.share()
                 defer release_gateway_state(move s_ref)
-                let sf_ref: std.sync.Shared<std.sync.Atomic<bool>> = shutdown_flag.share()
-                defer sf_ref.release()
-                if admin_ch.try_recv() is .Ok(af) {
-                    run_accept_loop(move af, s_ref, sf_ref, Option.None, 99u64, true, 64u64, 5u64, 1024u64 * 1024u64)
-                }
+                std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| { run_offload_worker(st.hub, job_ch) })
             })
         }
 
-        // 5. Public HTTP/1.1 + h2c + TLS workers
+        // 5. Event loops: the isolated admin listener, then one per public listener
         let wi: u64 = 0u64
-        while wi < n_pub {
-            let wid: u64 = wi
+        while wi < n_shards {
+            let is_admin: bool = wi == n_pub
             wi += 1u64
             tasks.push_linear(fork {
                 let s_ref: std.sync.Shared<GatewayState> = state.share()
                 defer release_gateway_state(move s_ref)
                 let sf_ref: std.sync.Shared<std.sync.Atomic<bool>> = shutdown_flag.share()
                 defer sf_ref.release()
-                if pub_ch.try_recv() is .Ok(pf) {
-                    run_accept_loop(
-                        move pf,
-                        s_ref,
-                        sf_ref,
-                        tls_pem.clone(),
-                        wid,
-                        false,
-                        per_worker_conns,
-                        srv_cfg.header_read_timeout_secs,
-                        srv_cfg.max_body_bytes,
-                    )
+                let got: Option<std.os.Fd> = if is_admin {
+                    match admin_ch.try_recv() { .Ok(f) => Option.Some(move f), .Err(_) => Option.None }
+                } else {
+                    match pub_ch.try_recv() { .Ok(f) => Option.Some(move f), .Err(_) => Option.None }
                 }
+                if move got is .Some(lf) {
+                    let pem: Option<LoadedTlsPem> = if is_admin { Option.None } else { tls_pem.clone() }
+                    let cap: u64 = if is_admin { srv_cfg.max_connections + 64u64 } else { srv_cfg.max_connections }
+                    let lraw: i32 = std.os.into_raw(move lf)
+                    std.sync.Shared.with<GatewayState, ()>(s_ref, |st: GatewayState| {
+                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(sf_ref, |stop: std.sync.Atomic<bool>| {
+                            run_shard(lraw, st, stop, job_ch, pem, is_admin, cap, drain_ms)
+                        })
+                    })
+                }
+                let last: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(done_shards, |n: std.sync.Atomic<u64>| -> bool {
+                    n.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 >= n_shards
+                })
+                if last { job_ch.close() }
             })
         }
 
@@ -1704,6 +852,8 @@ pub fn serve_gateway_with_listeners(
         })
     }
 
+    job_ch.close_drain(|move j: Job| { release_job(move j) })
+    done_shards.release()
     pub_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
     admin_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
     sig_ch.close_drain(|move w: std.sys.SignalWatcher| { let _ = try { std.sys.Signals.close(move w)?; () } catch { _ => () } })
@@ -1714,7 +864,7 @@ pub fn serve_gateway(
     config_path: Option<str>,
     worker_threads: u64,
     log_json: bool,
-) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let workers: u64 = if config.server.thread_per_core && std.os.linux() {
         std.num.max<u64>(worker_threads, 1u64)
     } else {
@@ -1785,6 +935,11 @@ pub fn serve_gateway(
         },
     }
     defer release_gateway_state(move state)
+    std.sync.Shared.with<GatewayState, ()>(state, |st: GatewayState| {
+        let first: std.sync.Shared<RuntimeSnapshot> = gateway_load_snapshot(st)
+        std.sync.Shared.with<RuntimeSnapshot, ()>(first, |s: RuntimeSnapshot| { snapshot_resolve_upstreams(s) })
+        release_shared_snapshot(move first)
+    })
 
     let shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
     defer shutdown_flag.release()

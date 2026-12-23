@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Built for OxidePHP](https://img.shields.io/badge/Built%20for-OxidePHP-orange.svg)](https://github.com/goncalosoaresdev/oxidephp)
 
-High-performance, pure-**Blood** (`v0.0.20`, zero C FFI) API Gateway purpose-built for **[OxidePHP](https://github.com/goncalosoaresdev/oxidephp)** microservices (native HTTP/1.1 & HTTP/2 `h2c` + pure-Blood TLS 1.3 + sharded TinyLFU cache + GCRA rate limiter + native Redis).
+API gateway written in **Blood** (`v0.0.20`), built for **[OxidePHP](https://github.com/goncalosoaresdev/oxidephp)** microservices. Clients connect over HTTP/1.1 or HTTP/2; OxidePHP is reached over keep-alive HTTP/1.1, by TCP or Unix socket. The only foreign code is six libc socket calls.
 
-Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `auth_request` subrequests — eliminating per-request auth hops, HTTP/1.1 upstream bottlenecks, and copy-pasted location blocks.
+Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `auth_request` subrequests — eliminating per-request auth hops and copy-pasted location blocks.
 
 ---
 
@@ -19,7 +19,9 @@ Designed as a drop-in, zero-overhead replacement for Nginx API gateways using `a
   - **Tier 3 — Upstream Subrequest Fallback**: Transparently falls back to `/api/internal/verify` on cache misses, honoring `Cache-Control: max-age` / `no-store`.
 - **Automatic Anti-Spoofing & Optional HMAC Context Signing** — Automatically strips untrusted client-supplied headers (`X-Gateway-Secret`, `X-User-Id`, `X-Permissions`, `X-Features`, etc.) before injecting verified auth headers, with optional HMAC-SHA256 signed context headers (`X-Gateway-Signature` + `X-Gateway-Timestamp`).
 - **Native OxidePHP Integration**
-  - **Striped HTTP/2 (`h2c`) & Unix Domain Socket (`unix://`) Upstreams** — Stripes concurrent requests across persistent HTTP/2 sockets (`h2c_connections`) with tuned `1 MiB` / `4 MiB` flow-control windows and HPACK header compression directly to OxidePHP over TCP or `unix://` UDS.
+  - **One event loop per CPU core**: a slow or idle client never occupies a thread, and responses (including SSE) stream to the client as PHP produces them.
+  - **Persistent HTTP/1.1 and Unix socket (`unix://`) upstreams**, the two transports OxidePHP serves. OxidePHP has no `h2c`, so `protocol = "h2c"` is refused at start-up.
+  - **A request PHP may have run is never sent twice** unless repeating it is harmless (`GET`, `HEAD`, `OPTIONS` without a body). Refused connections and OxidePHP's pre-execution `503 overloaded` move to another node for every method.
   - **Live OxidePHP Worker-Saturation Load Balancing & Overload Shedding** — Actively probes `/healthz` (ejecting `503 {"status":"draining"}` on `SIGTERM`), ingests in-band `X-Oxide-Load` headers, scrapes OxidePHP's `/_oxide/stats`, propagates `X-Oxide-Deadline-Ms`, and sheds overload cleanly with `503 Retry-After`.
   - **Dynamic DNS Discovery & Speculative Request Hedging** — Periodically resolves multi-A-record ECS/Kubernetes service names into individual load-balanced nodes and supports speculative request hedging (`hedge_after_ms`) with immediate sibling cancellation.
 - **High-Throughput Edge Offloading**
@@ -41,6 +43,12 @@ docker build --target test .
 docker build -t oxide-gateway:latest .
 ```
 
+The integration suite puts the gateway in front of real OxidePHP containers, with clients that disconnect at random while PHP nodes restart:
+
+```bash
+GATEWAY_IMAGE=oxide-gateway:latest tests/integration/run.sh
+```
+
 ### 2. Validate & Run with the Example Config
 
 ```bash
@@ -60,6 +68,33 @@ docker run --rm \
 ```
 
 See [`examples/gateway.toml`](examples/gateway.toml) for a complete drop-in replacement of an Nginx `auth_request` gateway.
+
+---
+
+## Running with OxidePHP
+
+On each OxidePHP node:
+
+```bash
+OXIDE_GATEWAY_MODE=true               # load headers and request deadlines
+OXIDE_TRUSTED_PROXIES=10.0.0.0/8      # the gateway's network, so PHP sees the real client address
+OXIDE_UNIX_SOCKET=/run/oxide/app.sock # optional, for a gateway on the same host
+```
+
+| Gateway setting | Default | Notes |
+|---|---|---|
+| `server.trusted_proxies` | `[]` | Networks whose `X-Forwarded-*` is believed. Set it when a load balancer sits in front |
+| `server.trust_forwarded_headers` | `false` | Believes every peer. Only for a gateway that clients cannot reach directly |
+| `server.keepalive_timeout_secs` | `75` | Idle client connections |
+| `server.drain_grace_secs` | `3` | How long `/healthz` answers 503 after `SIGTERM` before the listener closes |
+| `upstreams.*.pool_idle_timeout_secs` | `50` | Keep it below OxidePHP's 60 s |
+| `upstreams.*.pool_max_idle_per_host` | `256` | Per CPU core. Too low a value reopens connections under load until ports run out |
+| `upstreams.*.retries` | `1` | Other nodes to try. `0` turns failover off |
+| `auth.*.cache_by_uri` | `false` | Set to `true` if the auth service decides by URL. Otherwise a cached "allow" applies to every URL. Not available with `redis` |
+
+Paths containing `.` or `..` segments, plain or percent-encoded, are answered with `400`: PHP could resolve them to a route with different rules.
+
+**TLS:** `[server.tls]` uses Blood's own TLS library, whose authors describe it as pre-alpha and unaudited. Terminate TLS in front of the gateway for anything exposed to the internet.
 
 ---
 

@@ -1,9 +1,9 @@
 namespace oxide_gateway
 
-/// Self-contained synthetic workload exercising every hot path (HTTP/1.1 & HTTP/2 h2c proxy,
+/// Self-contained synthetic workload exercising every hot path (HTTP/1.1 & HTTP/2 clients, OxidePHP proxying,
 /// Radix Trie routing, auth cache + BLAKE3, GCRA rate limiter, edge cache + zstd/gzip, and
 /// `/healthz`) to generate accurate LLVM PGO profiles during release builds.
-pub fn run_pgo_training() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_pgo_training() -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.os.Libc, std.tasks.Tasks } {
     let up_fd: std.os.Fd = try {
         bind_tcp_listener(http.LOOPBACK, 0u16, false, 128i32)?
     } catch {
@@ -137,7 +137,7 @@ key = \"header:X-Tenant-Id\"
 
         std.time.sleep(std.time.millis(50i64))
 
-        let gw_node: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(new_upstream_node("http://127.0.0.1:$pub_port", "127.0.0.1:$pub_port", "127.0.0.1", pub_port, Option.None, 1u64))
+        let gw_node: std.sync.Shared<UpstreamNode> = std.sync.Shared.new(new_upstream_node("http://127.0.0.1:$pub_port", "127.0.0.1:$pub_port", "127.0.0.1", pub_port, Option.None))
         defer release_shared_node(move gw_node)
         let i: u64 = 0u64
         while i < 400u64 {
@@ -173,7 +173,7 @@ key = \"header:X-Tenant-Id\"
                 UpstreamRequest { method: "GET", path_and_query: "/api/v1/orders/$i", headers: h, body: Vec.new() }
             }
             let _ = std.sync.Shared.with<UpstreamNode, ()>(gw_node, |nd: UpstreamNode| {
-                let _ = try { let _ = send_h1_request(nd, 1000u64, 8u64, ureq, 2000u64)?; () } catch { _ => () }
+                let _ = try { let _ = blocking_request(nd, Option.None, 1000u64, ureq, 2000u64)?; () } catch { _ => () }
             })
             i += 1u64
         }

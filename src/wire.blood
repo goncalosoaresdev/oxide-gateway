@@ -1,0 +1,363 @@
+namespace oxide_gateway
+
+/// Position of one `Name: value` line inside a [[HeaderBlock]].
+@derive(Copy)
+pub struct HeaderSpan {
+    pub name_at: u32,
+    pub name_len: u32,
+    pub value_at: u32,
+    pub value_len: u32,
+}
+
+/// Raw header lines plus their spans. Values stay the exact bytes the peer sent (obs-text
+/// included), and a reused block costs no allocation per request.
+pub struct HeaderBlock {
+    pub raw: std.bytes.Bytes,
+    pub spans: Vec<HeaderSpan>,
+}
+
+pub fn HeaderBlock.new() -> HeaderBlock {
+    HeaderBlock { raw: std.bytes.Bytes.new(), spans: Vec.new() }
+}
+
+pub fn HeaderBlock.clear(mut h: HeaderBlock) {
+    h.raw.clear()
+    h.spans.clear()
+}
+
+@inline
+pub fn HeaderBlock.name(h: HeaderBlock, i: u64) -> [u8] from { h } {
+    let s: HeaderSpan = h.spans[i]
+    h.raw.view_range(s.name_at.to_u64(), (s.name_at + s.name_len).to_u64())
+}
+
+@inline
+pub fn HeaderBlock.value(h: HeaderBlock, i: u64) -> [u8] from { h } {
+    let s: HeaderSpan = h.spans[i]
+    h.raw.view_range(s.value_at.to_u64(), (s.value_at + s.value_len).to_u64())
+}
+
+pub fn HeaderBlock.push(mut h: HeaderBlock, name: [u8], value: [u8]) {
+    let name_at: u64 = h.raw.len()
+    h.raw.push_bytes(name)
+    let value_at: u64 = h.raw.len()
+    h.raw.push_bytes(value)
+    h.spans.push(HeaderSpan {
+        name_at: name_at.to_u32(),
+        name_len: name.len().to_u32(),
+        value_at: value_at.to_u32(),
+        value_len: value.len().to_u32(),
+    })
+}
+
+/// Appends every line of `lines` (`Name: value\r\n` repeated). Returns `false` on a malformed line.
+pub fn HeaderBlock.parse_lines(mut h: HeaderBlock, lines: [u8]) -> bool {
+    let base: u64 = h.raw.len()
+    h.raw.push_bytes(lines)
+    let end: u64 = lines.len()
+    let at: u64 = 0u64
+    while at < end {
+        let nl: u64 = std.bytes.find_byte(lines, at, end, 10u8)
+        let stop: u64 = nl
+        if stop > at && lines[stop - 1u64] == 13u8 { stop -= 1u64 }
+        if stop == at { break }
+        let colon: u64 = std.bytes.find_byte(lines, at, stop, 58u8)
+        if colon == stop || colon == at { return false }
+        let ni: u64 = at
+        while ni < colon {
+            if !http.is_tchar(lines[ni]) { return false }
+            ni += 1u64
+        }
+        let vs: u64 = colon + 1u64
+        while vs < stop && http.is_ows(lines[vs]) { vs += 1u64 }
+        let ve: u64 = stop
+        while ve > vs && http.is_ows(lines[ve - 1u64]) { ve -= 1u64 }
+        let vi: u64 = vs
+        while vi < ve {
+            if !http.is_field_byte(lines[vi]) { return false }
+            vi += 1u64
+        }
+        h.spans.push(HeaderSpan {
+            name_at: (base + at).to_u32(),
+            name_len: (colon - at).to_u32(),
+            value_at: (base + vs).to_u32(),
+            value_len: (ve - vs).to_u32(),
+        })
+        at = nl + 1u64
+    }
+    true
+}
+
+/// Case-insensitive comparison of a header name against a lowercase literal.
+@inline
+pub fn bytes_eq_ci(b: [u8], lit: str) -> bool {
+    b.len() == lit.len() && std.bytes.eq_ignore_ascii_case(b, 0u64, b.len(), lit)
+}
+
+pub fn HeaderBlock.find(h: HeaderBlock, name: str) -> Option<u64> {
+    let n: u64 = h.spans.len()
+    let want: u32 = name.len().to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        if h.spans[i].name_len == want && bytes_eq_ci(h.name(i), name) { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn HeaderBlock.has(h: HeaderBlock, name: str) -> bool { h.find(name) is .Some(_) }
+
+pub fn HeaderBlock.get(h: HeaderBlock, name: str) -> Option<str> {
+    match h.find(name) {
+        .Some(i) => Option.Some(std.text.from_utf8_lossy(h.value(i))),
+        .None => Option.None,
+    }
+}
+
+/// Every line as owned text, names lowercased, for the policy code (JWT, CORS, cache, Redis).
+pub fn HeaderBlock.to_pairs(h: HeaderBlock) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(h.spans.len())
+    let i: u64 = 0u64
+    while i < h.spans.len() {
+        out.push(HeaderPair {
+            name: to_ascii_lower(std.text.from_utf8_lossy(h.name(i))),
+            value: std.text.from_utf8_lossy(h.value(i)),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Connection-level fields a proxy must never forward (RFC 9110 §7.6.1).
+pub fn is_hop_by_hop_name(name: [u8]) -> bool {
+    match name.len() {
+        2u64 => bytes_eq_ci(name, HDR_TE),
+        7u64 => bytes_eq_ci(name, HDR_UPGRADE) || bytes_eq_ci(name, HDR_TRAILER),
+        8u64 => bytes_eq_ci(name, HDR_TRAILERS),
+        10u64 => bytes_eq_ci(name, HDR_CONNECTION) || bytes_eq_ci(name, HDR_KEEP_ALIVE),
+        16u64 => bytes_eq_ci(name, "proxy-connection"),
+        17u64 => bytes_eq_ci(name, HDR_TRANSFER_ENCODING),
+        18u64 => bytes_eq_ci(name, HDR_PROXY_AUTHENTICATE),
+        19u64 => bytes_eq_ci(name, HDR_PROXY_AUTHORIZATION),
+        _ => false,
+    }
+}
+
+/// Extra field names nominated by `Connection:` (rare; empty for `keep-alive` and `close`).
+pub fn connection_nominated(h: HeaderBlock) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < h.spans.len() {
+        if bytes_eq_ci(h.name(i), HDR_CONNECTION) {
+            let v: [u8] = h.value(i)
+            if !bytes_eq_ci(v, "keep-alive") && !bytes_eq_ci(v, "close") {
+                let parts: Vec<str> = split_csv(std.text.from_utf8_lossy(v))
+                for p in parts {
+                    if !eq_ci(p, "keep-alive") && !eq_ci(p, "close") { out.push(to_ascii_lower(p)) }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+@inline
+pub fn name_in(list: [str], name: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if bytes_eq_ci(name, list[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+pub fn put_header(mut out: std.bytes.Bytes, name: [u8], value: [u8]) {
+    out.push_bytes(name)
+    out.push_str(": ")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BodyFraming {
+    Empty,
+    Sized { len: u64 },
+    Chunked,
+    UntilClose,
+}
+
+/// A parsed upstream response head. `end` is the offset of the first body byte in the buffer.
+@derive(Copy)
+pub struct ResponseHead {
+    pub status: u16,
+    pub end: u64,
+    pub framing: BodyFraming,
+    pub keep_alive: bool,
+}
+
+pub enum ResponseHeadStep {
+    More,
+    Bad,
+    Whole { head: ResponseHead },
+}
+
+/// Parses one HTTP/1.1 response head from the front of `rx` into `into`. Ambiguous framing
+/// (conflicting lengths, `Content-Length` with `Transfer-Encoding`, unknown codings) is refused:
+/// guessing there would desynchronise a pooled connection.
+pub fn parse_response_head(rx: [u8], mut scan: u64, max_head: u64, is_head: bool, mut into: HeaderBlock) -> ResponseHeadStep {
+    let n: u64 = rx.len()
+    let from: u64 = if scan > 3u64 { scan - 3u64 } else { 0u64 }
+    let at: u64 = std.bytes.find(rx, from, n, "\r\n\r\n")
+    if at == n {
+        scan = n
+        return if n > max_head { ResponseHeadStep.Bad } else { ResponseHeadStep.More }
+    }
+    let end: u64 = at + 4u64
+    if end > max_head || n < 13u64 { return ResponseHeadStep.Bad }
+    if !std.bytes.eq(rx[0u64..7u64], "HTTP/1.") || rx[8u64] != 32u8 { return ResponseHeadStep.Bad }
+    let minor: u8 = rx[7u64]
+    if minor != 48u8 && minor != 49u8 { return ResponseHeadStep.Bad }
+    let status: u16 = 0u16
+    let i: u64 = 9u64
+    while i < 12u64 {
+        let d: u8 = rx[i]
+        if d < 48u8 || d > 57u8 { return ResponseHeadStep.Bad }
+        status = status * 10u16 + (d - 48u8).to_u16()
+        i += 1u64
+    }
+    if status < 100u16 { return ResponseHeadStep.Bad }
+    let line_end: u64 = std.bytes.find_byte(rx, 0u64, end, 10u8) + 1u64
+    into.clear()
+    if line_end < at + 2u64 {
+        if !into.parse_lines(rx[line_end..(at + 2u64)]) { return ResponseHeadStep.Bad }
+    }
+
+    let length: Option<u64> = Option.None
+    let chunked: bool = false
+    let keep_alive: bool = minor == 49u8
+    let hi: u64 = 0u64
+    while hi < into.spans.len() {
+        let nm: [u8] = into.name(hi)
+        if bytes_eq_ci(nm, HDR_CONTENT_LENGTH) {
+            let .Some(v) = parse_length(into.value(hi)) else { return ResponseHeadStep.Bad }
+            if length is .Some(prev) {
+                if prev != v { return ResponseHeadStep.Bad }
+            }
+            length = Option.Some(v)
+        } else if bytes_eq_ci(nm, HDR_TRANSFER_ENCODING) {
+            if chunked || !bytes_eq_ci(into.value(hi), "chunked") { return ResponseHeadStep.Bad }
+            chunked = true
+        } else if bytes_eq_ci(nm, HDR_CONNECTION) {
+            let v: str = std.text.from_utf8_lossy(into.value(hi))
+            if csv_has_token(v, "close") { keep_alive = false }
+            else if minor == 48u8 && csv_has_token(v, "keep-alive") { keep_alive = true }
+        }
+        hi += 1u64
+    }
+    if chunked && length is .Some(_) { return ResponseHeadStep.Bad }
+
+    let framing: BodyFraming = if is_head || status < 200u16 || status == 204u16 || status == 304u16 {
+        BodyFraming.Empty
+    } else if chunked {
+        BodyFraming.Chunked
+    } else {
+        match length {
+            .Some(0u64) => BodyFraming.Empty,
+            .Some(len) => BodyFraming.Sized { len },
+            .None => BodyFraming.UntilClose,
+        }
+    }
+    if framing is BodyFraming.UntilClose { keep_alive = false }
+    ResponseHeadStep.Whole { head: ResponseHead { status, end, framing, keep_alive } }
+}
+
+pub fn csv_has_token(v: str, token: str) -> bool {
+    if eq_ci(v, token) { return true }
+    let parts: Vec<str> = split_csv(v)
+    for p in parts {
+        if eq_ci(p, token) { return true }
+    }
+    false
+}
+
+priv fn parse_length(v: [u8]) -> Option<u64> {
+    if v.len() == 0u64 || v.len() > 18u64 { return Option.None }
+    let n: u64 = 0u64
+    for d in v {
+        if d < 48u8 || d > 57u8 { return Option.None }
+        n = n * 10u64 + (d - 48u8).to_u64()
+    }
+    Option.Some(n)
+}
+
+/// `HTTP/1.1 <status> <reason>\r\n`, also for codes the http package has no reason phrase for.
+pub fn put_status_line(mut out: std.bytes.Bytes, status: u16) {
+    let known: str = http.status_line(status)
+    if known.len() > 0u64 {
+        out.push_str(known)
+    } else {
+        out.push_str("HTTP/1.1 ")
+        out.push_u64(status.to_u64())
+        out.push_str(" \r\n")
+    }
+}
+
+/// One IPv4 network for `server.trusted_proxies`.
+@derive(Copy)
+pub struct Ipv4Net { pub net: u32, pub mask: u32 }
+
+pub fn parse_ipv4_net(raw: str) -> Option<Ipv4Net> {
+    let t: str = trim_ascii(raw)
+    let slash: u64 = find_byte_from(t, 47u8, 0u64) ?? t.len()
+    let .Some(ip) = parse_ipv4(t[0u64..slash]) else { return Option.None }
+    let bits: u64 = 32u64
+    if slash < t.len() {
+        let .Some(b) = parse_u64_slice(t, slash + 1u64, t.len()) else { return Option.None }
+        if b > 32u64 { return Option.None }
+        bits = b
+    }
+    let mask: u32 = if bits == 0u64 { 0u32 } else { 0xffff_ffffu32 << (32u64 - bits).to_u32() }
+    Option.Some(Ipv4Net { net: ip & mask, mask })
+}
+
+pub fn ipv4_in_nets(ip: u32, nets: Vec<Ipv4Net>) -> bool {
+    for n in nets {
+        if (ip & n.mask) == n.net { return true }
+    }
+    false
+}
+
+/// The client address behind trusted hops: walks `X-Forwarded-For` right to left and stops at the
+/// first address that is not itself a trusted proxy. Anything left of that is client-supplied.
+pub fn client_ip_from_xff(peer: str, xff: Option<str>, nets: Vec<Ipv4Net>) -> str {
+    let .Some(list) = xff else { return peer.clone() }
+    let hops: Vec<str> = split_csv(list)
+    let i: u64 = hops.len()
+    let best: str = peer.clone()
+    while i > 0u64 {
+        i -= 1u64
+        let hop: str = hops[i].clone()
+        let .Some(ip) = parse_ipv4(hop) else {
+            // An IPv6 client behind a trusted IPv4 proxy: accept the address, stop walking.
+            return if is_ip_literal(hop) { hop } else { best }
+        }
+        best = hop
+        if !ipv4_in_nets(ip, nets) { return best }
+    }
+    best
+}
+
+priv fn is_ip_literal(s: str) -> bool {
+    if s.len() < 2u64 || s.len() > 45u64 { return false }
+    let i: u64 = 0u64
+    let colon: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 58u8 { colon = true }
+        else if b != 46u8 && std.enc.hex_nibble(b) is .None { return false }
+        i += 1u64
+    }
+    colon
+}

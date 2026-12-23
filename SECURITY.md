@@ -20,7 +20,7 @@ Please include as much of the following as possible:
 
 - A clear description of the vulnerability and its potential impact (e.g., auth cache poisoning, header spoofing / bypass, HTTP request smuggling, rate-limit bypass, or DoS).
 - Steps to reproduce or a minimal proof of concept.
-- Affected version, `gateway.toml` configuration (redacting secrets), and upstream protocol (`http1` or `h2c`).
+- Affected version, `gateway.toml` configuration (redacting secrets), and upstream transport (TCP or Unix socket).
 
 ## Disclosure Process
 

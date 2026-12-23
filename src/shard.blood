@@ -1,0 +1,1325 @@
+namespace oxide_gateway
+
+// One shard is one thread, one poller and three slabs: client connections (`downs`), exchanges
+// (`exs`) and OxidePHP connections (`ups`). Nothing here blocks.
+
+pub const NONE: u32 = 0xffff_ffffu32
+const TOK_LISTEN: u64 = 0xffff_ffff_ffff_ff01u64
+const TOK_WAKE: u64 = 0xffff_ffff_ffff_ff02u64
+const UP_BIT: u64 = 0x8000_0000u64
+
+const WATCH_R: u8 = 1u8
+const WATCH_W: u8 = 2u8
+
+const READ_CHUNK: u64 = 65_536u64
+const READ_ROUNDS: u64 = 4u64
+const ACCEPT_BUDGET: u64 = 64u64
+/// Bytes of the next pipelined request kept while one is running.
+const PIPELINE_MAX: u64 = 65_536u64
+/// Client backlog at which reading from PHP stops, and at which it resumes.
+pub const PAUSE_AT: u64 = 262_144u64
+const RESUME_AT: u64 = 65_536u64
+const WRITE_STALL_MS: u64 = 30_000u64
+const HANDSHAKE_MS: u64 = 10_000u64
+const LINGER_MS: u64 = 1_000u64
+const MAX_WAIT_MS: u64 = 250u64
+/// Room is left below OxidePHP's own limits (32768 bytes, 100 fields) for what the gateway adds.
+const MAX_HEAD: u64 = 24_576u64
+const MAX_FIELDS: u64 = 88u64
+
+pub bundle ShardSvc = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.os.Libc }
+
+pub const PH_FREE: u8 = 0u8
+pub const PH_HANDSHAKE: u8 = 1u8
+pub const PH_IDLE: u8 = 2u8
+pub const PH_HEAD: u8 = 3u8
+pub const PH_BODY: u8 = 4u8
+pub const PH_BUSY: u8 = 5u8
+pub const PH_H2: u8 = 6u8
+/// Response sent, write side shut: discard input briefly so the peer reads the answer, not a reset.
+pub const PH_LINGER: u8 = 7u8
+
+pub enum TlsWire {
+    Hs { hs: tls.io.Handshake },
+    Open { s: tls.io.Stream },
+}
+
+/// A client connection.
+pub struct Down {
+    pub gen: u32,
+    pub phase: u8,
+    pub fd: i32,
+    pub watch: u8,
+    pub tls: bool,
+    pub peer: u32,
+    pub peer_s: str,
+    pub rx: std.bytes.Bytes,
+    pub scan: u64,
+    pub tx: std.bytes.Bytes,
+    pub tx_at: u64,
+    pub deadline_ms: u64,
+    pub ex: u32,
+    pub body_left: u64,
+    pub body_chunked: bool,
+    pub dec: http.ChunkedDecoder,
+    pub h2: Option<http.H2Conn>,
+    pub h2_at: u64,
+    pub h2_exs: Vec<u32>,
+    pub close_after: bool,
+    pub linger: bool,
+}
+
+pub const UP_FREE: u8 = 0u8
+pub const UP_CONNECTING: u8 = 1u8
+pub const UP_BUSY: u8 = 2u8
+pub const UP_IDLE: u8 = 3u8
+
+/// A connection to an OxidePHP node. Idle ones stay registered, so a close by the runtime is seen
+/// before a request is written to it.
+pub struct Up {
+    pub gen: u32,
+    pub state: u8,
+    pub fd: i32,
+    pub watch: u8,
+    pub key: u64,
+    pub node_key: u64,
+    pub ex: u32,
+    pub reused: bool,
+    pub got_bytes: bool,
+    pub sent: bool,
+    pub headed: bool,
+    pub keep: bool,
+    pub paused: bool,
+    pub head: std.bytes.Bytes,
+    pub head_at: u64,
+    pub body_at: u64,
+    pub rx: std.bytes.Bytes,
+    pub scan: u64,
+    pub framing: BodyFraming,
+    pub left: u64,
+    pub dec: http.ChunkedDecoder,
+    pub deadline_ms: u64,
+    pub started_ns: u64,
+}
+
+/// An exchange whose client has gone.
+pub struct Orphan { pub ex: u32, pub gen: u32 }
+
+pub struct Pool { pub key: u64, pub idle: Vec<u32> }
+
+/// The parts of the server configuration the socket layer reads, copied once per snapshot.
+@derive(Copy)
+pub struct Limits {
+    pub header_ms: u64,
+    pub keep_ms: u64,
+    pub request_ms: u64,
+    pub max_body: u64,
+}
+
+pub struct Shard {
+    pub id: u32,
+    pub admin: bool,
+    pub poller: std.sys.Poller,
+    pub downs: Vec<Down>,
+    pub down_free: Vec<u32>,
+    pub wires: Vec<Option<TlsWire>>,
+    pub exs: Vec<Ex>,
+    pub ex_free: Vec<u32>,
+    pub ups: Vec<Up>,
+    pub up_free: Vec<u32>,
+    pub up_nodes: Vec<Option<std.sync.Shared<UpstreamNode>>>,
+    pub pools: Vec<Pool>,
+    /// Connections that may hold another complete pipelined request.
+    pub again: Vec<u32>,
+    /// Exchanges whose client is gone.
+    pub reap: Vec<Orphan>,
+    pub jobs: Vec<JobReq>,
+    pub cur_slot: u64,
+    pub snap_refs: Vec<u64>,
+    pub lim: Limits,
+    pub now_ns: u64,
+    pub now_ms: u64,
+    pub date: [u8; 37],
+    pub next_due_ms: u64,
+    pub open: u64,
+    pub closing: bool,
+    pub scratch: std.bytes.Bytes,
+}
+
+// =========================================================================
+// Sockets: >= 0 bytes moved, -2 would block, -1 failed
+// =========================================================================
+
+priv fn io_code(err: std.sys.IoError) -> i64 {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => -2i64,
+        std.sys.IoKind.Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 },
+        _ => -1i64,
+    }
+}
+
+priv fn sock_send(raw: i32, buf: std.bytes.Bytes, from: u64) -> i64 needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    let n: i64 = try { std.sys.Net.send_from(f, buf, from)?.to_i64() } catch { err => io_code(err) }
+    let _ = std.os.into_raw(move f)
+    n
+}
+
+priv fn sock_send2(raw: i32, a: [u8], b: [u8]) -> i64 needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    let n: i64 = try { std.sys.Net.send_vectored2(f, a, b)?.to_i64() } catch { err => io_code(err) }
+    let _ = std.os.into_raw(move f)
+    n
+}
+
+priv fn sock_recv(raw: i32, mut into: std.bytes.Bytes, max: u64) -> i64 needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    let n: i64 = try { std.sys.Net.recv_upto(f, mut into, max)?.to_i64() } catch { err => io_code(err) }
+    let _ = std.os.into_raw(move f)
+    n
+}
+
+priv fn watch_fd(mut p: std.sys.Poller, fd: i32, tok: u64, old: u8, want: u8) -> bool needs { std.sys.Poll } {
+    if old == want { return true }
+    if want == 0u8 {
+        let _ = std.sys.Poll.deregister(mut p, fd) ?? ()
+        return true
+    }
+    let interest: std.sys.Interest = if want == WATCH_R {
+        std.sys.Interest.of(.Readable)
+    } else if want == WATCH_W {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    }
+    let t: std.sys.Token = std.sys.Token { raw: tok }
+    try {
+        if old == 0u8 { std.sys.Poll.register(mut p, fd, t, interest)? } else { std.sys.Poll.modify(mut p, fd, t, interest)? }
+        true
+    } catch { _ => false }
+}
+
+@inline
+priv fn token_of(gen: u32, idx: u32, up: bool) -> u64 {
+    (gen.to_u64() << 32u64) | idx.to_u64() | (if up { UP_BIT } else { 0u64 })
+}
+
+pub fn note_due(mut sh: Shard, at_ms: u64) {
+    if at_ms > 0u64 && at_ms < sh.next_due_ms { sh.next_due_ms = at_ms }
+}
+
+priv fn down_due(mut sh: Shard, d: u64, at_ms: u64) {
+    sh.downs[d].deadline_ms = at_ms
+    note_due(mut sh, at_ms)
+}
+
+pub fn up_due(mut sh: Shard, u: u64, at_ms: u64) {
+    sh.ups[u].deadline_ms = at_ms
+    note_due(mut sh, at_ms)
+}
+
+/// Keeps a buffer for reuse, unless one large message grew it.
+pub fn recycle(mut b: std.bytes.Bytes) {
+    if b.cap() > 262_144u64 { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+// =========================================================================
+// Client connections
+// =========================================================================
+
+priv fn new_down() -> Down {
+    Down {
+        gen: 1u32, phase: PH_FREE, fd: -1i32, watch: 0u8, tls: false, peer: 0u32, peer_s: "",
+        rx: std.bytes.Bytes.new(), scan: 0u64, tx: std.bytes.Bytes.new(), tx_at: 0u64, deadline_ms: 0u64,
+        ex: NONE, body_left: 0u64, body_chunked: false, dec: http.ChunkedDecoder.new(),
+        h2: Option.None, h2_at: 0u64, h2_exs: Vec.new<u32>(), close_after: false, linger: false,
+    }
+}
+
+/// Unsent response bytes for the client of exchange `ei`.
+pub fn client_backlog(sh: Shard, d: u64, stream: u32) -> u64 {
+    let n: u64 = sh.downs[d].tx.len() - sh.downs[d].tx_at
+    if stream == 0u32 { return n }
+    if sh.downs[d].h2 is .Some(c) { n + c.queued_out(stream) } else { n }
+}
+
+/// The client of exchange `ei` is gone. The exchange lets go of its connection slot right away: the
+/// slot may belong to another client before this batch of events ends, and must never receive this
+/// answer. What is left is cleaned up at the top of the loop, matched by generation because the
+/// exchange may finish, and its own slot be reused, before that.
+priv fn ex_orphan(mut sh: Shard, ei: u32) {
+    let e: u64 = ei.to_u64()
+    if sh.exs[e].state == EX_FREE { return }
+    sh.exs[e].down = NONE
+    sh.reap.push(Orphan { ex: ei, gen: sh.exs[e].gen })
+}
+
+pub fn down_close(mut sh: Shard, st: GatewayState, d: u64) needs { ShardSvc } {
+    if sh.downs[d].phase == PH_FREE { return }
+    if sh.downs[d].watch != 0u8 {
+        let fd: i32 = sh.downs[d].fd
+        let _ = std.sys.Poll.deregister(mut sh.poller, fd) ?? ()
+    }
+    let wire: Option<TlsWire> = std.mem.replace(mut sh.wires[d], Option.None)
+    match move wire {
+        .Some(TlsWire.Hs { hs }) => hs.close(),
+        .Some(TlsWire.Open { s }) => {
+            let w: tls.io.Wire = s.close_notify()
+            let _ = w.flush()
+            w.close()
+        },
+        .None => std.sys.Net.close_quiet(move std.os.from_raw(sh.downs[d].fd)),
+    }
+    if sh.downs[d].ex != NONE { ex_orphan(mut sh, sh.downs[d].ex) }
+    let streams: Vec<u32> = std.mem.replace(mut sh.downs[d].h2_exs, Vec.new<u32>())
+    for e in streams { ex_orphan(mut sh, e) }
+    sh.downs[d].gen = if sh.downs[d].gen >= 0xffff_fff0u32 { 1u32 } else { sh.downs[d].gen + 1u32 }
+    sh.downs[d].phase = PH_FREE
+    sh.downs[d].fd = -1i32
+    sh.downs[d].watch = 0u8
+    sh.downs[d].ex = NONE
+    sh.downs[d].h2 = Option.None
+    sh.downs[d].h2_at = 0u64
+    sh.downs[d].deadline_ms = 0u64
+    recycle(mut sh.downs[d].rx)
+    recycle(mut sh.downs[d].tx)
+    sh.downs[d].scan = 0u64
+    sh.downs[d].tx_at = 0u64
+    sh.downs[d].close_after = false
+    sh.downs[d].linger = false
+    sh.down_free.push(d.to_u32())
+    sh.open -= 1u64
+    let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+}
+
+/// Moves pending output to the kernel. `false` when the connection failed.
+priv fn down_push(mut sh: Shard, d: u64, mut moved: bool) -> bool needs { ShardSvc } {
+    if !sh.downs[d].tls {
+        while sh.downs[d].tx_at < sh.downs[d].tx.len() {
+            let n: i64 = sock_send(sh.downs[d].fd, sh.downs[d].tx, sh.downs[d].tx_at)
+            if n == -2i64 { return true }
+            if n <= 0i64 { return false }
+            sh.downs[d].tx_at += n.to_u64()
+            moved = true
+        }
+        return true
+    }
+    let wire: Option<TlsWire> = std.mem.replace(mut sh.wires[d], Option.None)
+    match move wire {
+        .Some(TlsWire.Open { s }) => {
+            let own: tls.io.Stream = move s
+            let ok: bool = true
+            loop {
+                if own.wants_write() {
+                    match own.flush() {
+                        tls.io.Flush.Done => { moved = true },
+                        tls.io.Flush.Pending => break,
+                        tls.io.Flush.Failed { .. } => { ok = false; break },
+                    }
+                }
+                let at: u64 = sh.downs[d].tx_at
+                let end: u64 = sh.downs[d].tx.len()
+                if at >= end { break }
+                let (s2, fl) = own.write(sh.downs[d].tx.view_of()[at..std.num.min<u64>(end, at + 65_536u64)])
+                own = move s2
+                match fl {
+                    tls.io.Flow.Moved { n } => { sh.downs[d].tx_at += n; moved = true },
+                    tls.io.Flow.Blocked => break,
+                    _ => { ok = false; break },
+                }
+            }
+            put_wire(mut sh.wires[d], Option.Some(TlsWire.Open { s: move own }))
+            ok
+        },
+        .Some(TlsWire.Hs { hs }) => { put_wire(mut sh.wires[d], Option.Some(TlsWire.Hs { hs: move hs })); true },
+        .None => true,
+    }
+}
+
+/// Sends what it can, then applies everything that depends on the backlog: closing, resuming PHP
+/// reads, the write-stall deadline and the poll interest.
+pub fn down_flush(mut sh: Shard, st: GatewayState, d: u64) needs { ShardSvc } {
+    if sh.downs[d].phase == PH_FREE { return }
+    let moved: bool = false
+    if !down_push(mut sh, d, mut moved) {
+        down_close(mut sh, st, d)
+        return
+    }
+    let wire_busy: bool = if sh.wires[d] is .Some(TlsWire.Open { s }) { s.wants_write() } else { false }
+    let left: u64 = sh.downs[d].tx.len() - sh.downs[d].tx_at
+    if left == 0u64 {
+        recycle(mut sh.downs[d].tx)
+        sh.downs[d].tx_at = 0u64
+    } else if sh.downs[d].tx_at > PAUSE_AT {
+        let sent: u64 = sh.downs[d].tx_at
+        sh.downs[d].tx.consume(sent)
+        sh.downs[d].tx_at = 0u64
+    }
+    if left == 0u64 && !wire_busy {
+        if sh.downs[d].close_after && sh.downs[d].phase != PH_LINGER {
+            if !sh.downs[d].linger || sh.downs[d].tls {
+                down_close(mut sh, st, d)
+                return
+            }
+            let f: std.os.Fd = std.os.from_raw(sh.downs[d].fd)
+            let _ = std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+            sh.downs[d].phase = PH_LINGER
+            let at: u64 = sh.now_ms + LINGER_MS
+            down_due(mut sh, d, at)
+        } else if sh.downs[d].phase == PH_BUSY || (sh.downs[d].phase == PH_H2 && sh.downs[d].h2_exs.len() > 0u64) {
+            sh.downs[d].deadline_ms = 0u64
+        }
+    } else if moved || sh.downs[d].deadline_ms == 0u64 {
+        let at: u64 = sh.now_ms + WRITE_STALL_MS
+        down_due(mut sh, d, at)
+    }
+    if left < RESUME_AT { down_resume(mut sh, d) }
+    down_watch(mut sh, st, d)
+}
+
+priv fn down_resume(mut sh: Shard, d: u64) needs { ShardSvc } {
+    if sh.downs[d].ex != NONE { ex_resume(mut sh, d, sh.downs[d].ex) }
+    let i: u64 = 0u64
+    while i < sh.downs[d].h2_exs.len() {
+        let e: u32 = sh.downs[d].h2_exs[i]
+        ex_resume(mut sh, d, e)
+        i += 1u64
+    }
+}
+
+priv fn ex_resume(mut sh: Shard, d: u64, ei: u32) needs { ShardSvc } {
+    let e: u64 = ei.to_u64()
+    let u: u32 = sh.exs[e].up_a
+    if u == NONE || !sh.ups[u.to_u64()].paused { return }
+    if client_backlog(sh, d, sh.exs[e].stream) >= RESUME_AT { return }
+    sh.ups[u.to_u64()].paused = false
+    let at: u64 = sh.now_ms + sh.exs[e].timeout_ms
+    sh.exs[e].deadline_ms = at
+    note_due(mut sh, at)
+    up_watch(mut sh, u.to_u64())
+}
+
+pub fn down_watch(mut sh: Shard, st: GatewayState, d: u64) needs { ShardSvc } {
+    let ph: u8 = sh.downs[d].phase
+    if ph == PH_FREE { return }
+    let want: u8 = WATCH_R
+    if ph == PH_BUSY && sh.downs[d].rx.len() >= PIPELINE_MAX { want = 0u8 }
+    let wire_w: bool = match sh.wires[d] {
+        .Some(TlsWire.Hs { hs }) => hs.wants_write(),
+        .Some(TlsWire.Open { s }) => s.wants_write(),
+        .None => false,
+    }
+    if wire_w || sh.downs[d].tx_at < sh.downs[d].tx.len() { want = want | WATCH_W }
+    let old: u8 = sh.downs[d].watch
+    if old == want { return }
+    let fd: i32 = sh.downs[d].fd
+    let tok: u64 = token_of(sh.downs[d].gen, d.to_u32(), false)
+    if watch_fd(mut sh.poller, fd, tok, old, want) { sh.downs[d].watch = want } else { down_close(mut sh, st, d) }
+}
+
+/// Stores a TLS stream back in its slot; whatever was there is closed.
+priv fn put_wire(mut slot: Option<TlsWire>, move w: Option<TlsWire>) needs { ShardSvc } {
+    let old: Option<TlsWire> = std.mem.replace(mut slot, move w)
+    match move old {
+        .Some(TlsWire.Hs { hs }) => hs.close(),
+        .Some(TlsWire.Open { s }) => s.close(),
+        .None => (),
+    }
+}
+
+/// One non-blocking read: > 0 bytes, -2 nothing now, <= 0 otherwise means the peer is done.
+priv fn down_recv(mut sh: Shard, d: u64) -> i64 needs { ShardSvc } {
+    if !sh.downs[d].tls { return sock_recv(sh.downs[d].fd, mut sh.downs[d].rx, READ_CHUNK) }
+    let wire: Option<TlsWire> = std.mem.replace(mut sh.wires[d], Option.None)
+    match move wire {
+        .Some(TlsWire.Open { s }) => {
+            let own: tls.io.Stream = move s
+            let (s2, fl) = own.read(mut sh.downs[d].rx)
+            put_wire(mut sh.wires[d], Option.Some(TlsWire.Open { s: move s2 }))
+            match fl {
+                tls.io.Flow.Moved { n } => std.num.max<u64>(n, 1u64).to_i64(),
+                tls.io.Flow.Blocked => -2i64,
+                _ => -1i64,
+            }
+        },
+        .Some(TlsWire.Hs { hs }) => { put_wire(mut sh.wires[d], Option.Some(TlsWire.Hs { hs: move hs })); -2i64 },
+        .None => -2i64,
+    }
+}
+
+/// Advances a TLS handshake. `false` while it is not finished (or when it just failed).
+priv fn down_handshake(mut sh: Shard, st: GatewayState, d: u64) -> bool needs { ShardSvc } {
+    let wire: Option<TlsWire> = std.mem.replace(mut sh.wires[d], Option.None)
+    match move wire {
+        .Some(TlsWire.Hs { hs }) => {
+            let step: Option<tls.io.Drive> = try { Option.Some(hs.advance()?) } catch { _ => Option.None }
+            match move step {
+                .Some(tls.io.Drive.Waiting { hs: next }) => {
+                    put_wire(mut sh.wires[d], Option.Some(TlsWire.Hs { hs: move next }))
+                    down_watch(mut sh, st, d)
+                    false
+                },
+                .Some(tls.io.Drive.Open { stream }) => {
+                    let h2: bool = stream.alpn() == Option.Some("h2")
+                    put_wire(mut sh.wires[d], Option.Some(TlsWire.Open { s: move stream }))
+                    sh.downs[d].phase = PH_IDLE
+                    let at: u64 = sh.now_ms + sh.lim.header_ms
+                    down_due(mut sh, d, at)
+                    if h2 { h2_open(mut sh, d) }
+                    down_flush(mut sh, st, d)
+                    true
+                },
+                .None => {
+                    // `advance` closed the descriptor, which also removed it from the poller. It is
+                    // put back as an invalid one so `down_close` cannot touch a reused number.
+                    sh.downs[d].watch = 0u8
+                    sh.downs[d].fd = -1i32
+                    down_close(mut sh, st, d)
+                    false
+                },
+            }
+        },
+        .Some(TlsWire.Open { s }) => { put_wire(mut sh.wires[d], Option.Some(TlsWire.Open { s: move s })); true },
+        .None => true,
+    }
+}
+
+priv fn down_event(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, d: u64, ev: std.sys.PollEvent) needs { ShardSvc } {
+    let gen: u32 = sh.downs[d].gen
+    if sh.downs[d].phase == PH_HANDSHAKE {
+        if !down_handshake(mut sh, st, d) { return }
+    }
+    if ev.writable {
+        down_flush(mut sh, st, d)
+        if sh.downs[d].gen != gen { return }
+    }
+    if ev.error || (ev.hangup && sh.downs[d].phase == PH_BUSY) {
+        down_close(mut sh, st, d)
+        return
+    }
+    if !ev.readable && !ev.hangup { return }
+    let rounds: u64 = 0u64
+    while rounds < READ_ROUNDS {
+        rounds += 1u64
+        let n: i64 = down_recv(mut sh, d)
+        if n == -2i64 { break }
+        if n <= 0i64 {
+            down_close(mut sh, st, d)
+            return
+        }
+        if sh.downs[d].phase == PH_LINGER {
+            sh.downs[d].rx.clear()
+            continue
+        }
+        down_advance(mut sh, st, snap, d)
+        if sh.downs[d].gen != gen { return }
+        if sh.downs[d].phase == PH_BUSY && sh.downs[d].rx.len() >= PIPELINE_MAX { break }
+        if n.to_u64() < READ_CHUNK && !sh.downs[d].tls { break }
+    }
+    down_watch(mut sh, st, d)
+}
+
+const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// 0 = not HTTP/2, 1 = undecided, 2 = HTTP/2 with prior knowledge.
+priv fn preface_state(rx: [u8]) -> u8 {
+    let n: u64 = std.num.min<u64>(rx.len(), 24u64)
+    if !std.bytes.eq(rx[0u64..n], H2_PREFACE[0u64..n]) { return 0u8 }
+    if n < 24u64 { 1u8 } else { 2u8 }
+}
+
+priv fn h2_open(mut sh: Shard, d: u64) {
+    let cfg: http.H2Config = http.H2Config {
+        max_streams: 256u32,
+        max_body: sh.lim.max_body,
+        max_send_body: 0x3fff_ffff_ffffu64,
+        max_buffered: std.num.max<u64>(sh.lim.max_body * 2u64, 33_554_432u64),
+        max_send_buffered: 268_435_456u64,
+        initial_stream_window: 1_048_576u32,
+        connection_window: 4_194_304u32,
+    }
+    let c: http.H2Conn = http.H2Conn.open(http.H2Role.Server, cfg, mut sh.downs[d].tx)
+    sh.downs[d].h2 = Option.Some(move c)
+    sh.downs[d].h2_at = 0u64
+    sh.downs[d].phase = PH_H2
+    let at: u64 = sh.now_ms + sh.lim.keep_ms
+    down_due(mut sh, d, at)
+}
+
+/// Parses whatever is buffered and starts at most one HTTP/1.1 request.
+pub fn down_advance(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, d: u64) needs { ShardSvc } {
+    loop {
+        let ph: u8 = sh.downs[d].phase
+        if ph == PH_H2 { h2_pump(mut sh, st, snap, d); return }
+        if ph == PH_BODY {
+            if !down_body(mut sh, st, d) { return }
+            let ei: u32 = sh.downs[d].ex
+            sh.downs[d].phase = PH_BUSY
+            sh.downs[d].deadline_ms = 0u64
+            ex_begin(mut sh, st, snap, ei)
+            return
+        }
+        if ph != PH_IDLE && ph != PH_HEAD { return }
+        if sh.downs[d].close_after { return }
+        // A stray CRLF between requests is tolerated (RFC 9112 §2.2).
+        let skip: u64 = 0u64
+        while ph == PH_IDLE && skip < sh.downs[d].rx.len() && (sh.downs[d].rx.byte(skip) == 13u8 || sh.downs[d].rx.byte(skip) == 10u8) { skip += 1u64 }
+        if skip > 0u64 { sh.downs[d].rx.consume(skip) }
+        if sh.downs[d].rx.len() == 0u64 { return }
+        if ph == PH_IDLE {
+            sh.downs[d].phase = PH_HEAD
+            sh.downs[d].scan = 0u64
+            let at: u64 = sh.now_ms + sh.lim.header_ms
+            down_due(mut sh, d, at)
+        }
+        if !sh.admin {
+            let pf: u8 = preface_state(sh.downs[d].rx.view_of())
+            if pf == 1u8 { return }
+            if pf == 2u8 { h2_open(mut sh, d); continue }
+        }
+        let scan: u64 = sh.downs[d].scan
+        let step: http.HeadStep = http.next_head(sh.downs[d].rx.view_of(), mut scan, http.ConnLimits { max_head: MAX_HEAD, max_headers: MAX_FIELDS, max_body: sh.lim.max_body })
+        sh.downs[d].scan = scan
+        match step {
+            http.HeadStep.More => {
+                if sh.downs[d].rx.len() > MAX_HEAD { down_refuse(mut sh, st, d, 431u16) }
+                return
+            },
+            http.HeadStep.Refused { status, .. } => { down_refuse(mut sh, st, d, status); return },
+            http.HeadStep.Whole { head, end } => {
+                let ei: u32 = ex_alloc(mut sh)
+                let status: u16 = ex_from_h1(mut sh, ei, d, head)
+                if status != 0u16 {
+                    ex_discard(mut sh, ei)
+                    down_refuse(mut sh, st, d, status)
+                    return
+                }
+                sh.downs[d].rx.consume(end)
+                sh.downs[d].scan = 0u64
+                sh.downs[d].ex = ei
+                sh.downs[d].phase = PH_BODY
+                sh.downs[d].body_left = head.content_length
+                sh.downs[d].body_chunked = head.chunked
+                if head.chunked { sh.downs[d].dec = http.ChunkedDecoder.new() }
+                if (head.chunked || head.content_length > 0u64) {
+                    let at: u64 = sh.now_ms + sh.lim.request_ms
+                    down_due(mut sh, d, at)
+                    if head.expect_continue && sh.downs[d].rx.len() == 0u64 {
+                        sh.downs[d].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                        let gen: u32 = sh.downs[d].gen
+                        down_flush(mut sh, st, d)
+                        if sh.downs[d].gen != gen { return }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Collects the request body. `true` once it is complete.
+priv fn down_body(mut sh: Shard, st: GatewayState, d: u64) -> bool needs { ShardSvc } {
+    let e: u64 = sh.downs[d].ex.to_u64()
+    if !sh.downs[d].body_chunked {
+        let n: u64 = std.num.min<u64>(sh.downs[d].body_left, sh.downs[d].rx.len())
+        if n > 0u64 {
+            sh.exs[e].body.push_bytes(sh.downs[d].rx.view_range(0u64, n))
+            sh.downs[d].rx.consume(n)
+            sh.downs[d].body_left -= n
+        }
+        return sh.downs[d].body_left == 0u64
+    }
+    let rx: std.bytes.Bytes = std.mem.replace(mut sh.downs[d].rx, std.bytes.Bytes.new())
+    let dec: http.ChunkedDecoder = std.mem.replace(mut sh.downs[d].dec, http.ChunkedDecoder.new())
+    let bad: u16 = 0u16
+    let used: u64 = try { dec.feed_bounded(rx.view_of(), mut sh.exs[e].body, sh.lim.max_body)? } catch {
+        http.BadReply { .. } => { bad = 400u16; 0u64 },
+        http.BodyTooLarge { .. } => { bad = 413u16; 0u64 },
+    }
+    let done: bool = dec.is_done()
+    rx.consume(used)
+    sh.downs[d].rx = move rx
+    sh.downs[d].dec = move dec
+    if bad != 0u16 {
+        sh.downs[d].ex = NONE
+        ex_discard(mut sh, e.to_u32())
+        down_refuse(mut sh, st, d, bad)
+        return false
+    }
+    done
+}
+
+/// Answers a request that never became an exchange, then closes.
+priv fn down_refuse(mut sh: Shard, st: GatewayState, d: u64, status: u16) needs { ShardSvc } {
+    if status == 413u16 { let _ = st.counters.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    let body: str = if status == 413u16 {
+        "{\"error\":\"payload_too_large\",\"message\":\"Request body exceeds gateway limit\"}"
+    } else if status == 408u16 {
+        "{\"error\":\"request_timeout\",\"message\":\"Request was not received in time\"}"
+    } else if status == 431u16 {
+        "{\"error\":\"headers_too_large\",\"message\":\"Request headers exceed gateway limit\"}"
+    } else {
+        "{\"error\":\"bad_request\",\"message\":\"Invalid HTTP request\"}"
+    }
+    put_status_line(mut sh.downs[d].tx, status)
+    sh.downs[d].tx.push_str("content-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+    sh.downs[d].close_after = true
+    sh.downs[d].linger = true
+    sh.downs[d].phase = PH_BUSY
+    down_flush(mut sh, st, d)
+}
+
+priv fn h2_pump(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, d: u64) needs { ShardSvc } {
+    let gen: u32 = sh.downs[d].gen
+    loop {
+        let held: Option<http.H2Conn> = std.mem.replace(mut sh.downs[d].h2, Option.None)
+        let .Some(c) = move held else { return }
+        let at: u64 = sh.downs[d].h2_at
+        let dead: bool = false
+        let ev: Option<http.H2Event> = try { c.receive(sh.downs[d].rx.view_of(), mut at, mut sh.downs[d].tx)? } catch {
+            err => { dead = err.stream == 0u32; if dead { Option.None } else { continue_after_stream_error(err.stream) } },
+        }
+        sh.downs[d].h2 = Option.Some(move c)
+        sh.downs[d].h2_at = at
+        if dead {
+            sh.downs[d].close_after = true
+            down_flush(mut sh, st, d)
+            return
+        }
+        match move ev {
+            .None => break,
+            .Some(http.H2Event.Message { stream, message }) => {
+                let ei: u32 = ex_alloc(mut sh)
+                sh.downs[d].h2_exs.push(ei)
+                let status: u16 = ex_from_h2(mut sh, ei, d, stream, move message)
+                if status != 0u16 {
+                    ex_refuse(mut sh, st, snap, ei, status, "bad_request", "Invalid HTTP request")
+                } else {
+                    ex_begin(mut sh, st, snap, ei)
+                }
+                if sh.downs[d].gen != gen { return }
+            },
+            .Some(http.H2Event.Reset { stream, .. }) => {
+                let i: u64 = 0u64
+                while i < sh.downs[d].h2_exs.len() {
+                    let e: u32 = sh.downs[d].h2_exs[i]
+                    if sh.exs[e.to_u64()].stream == stream {
+                        let _ = sh.downs[d].h2_exs.swap_remove(i) ?? NONE
+                        ex_orphan(mut sh, e)
+                        break
+                    }
+                    i += 1u64
+                }
+            },
+            .Some(_) => (),
+        }
+    }
+    let used: u64 = sh.downs[d].h2_at
+    sh.downs[d].rx.consume(used)
+    sh.downs[d].h2_at = 0u64
+    h2_settle(mut sh, st, d)
+}
+
+/// A stream error already queued its RST_STREAM; the connection goes on.
+priv fn continue_after_stream_error(stream: u32) -> Option<http.H2Event> {
+    Option.Some(http.H2Event.Reset { stream, code: 0u32 })
+}
+
+/// Restarts the idle clock when the last stream ends, and finishes a draining connection.
+pub fn h2_settle(mut sh: Shard, st: GatewayState, d: u64) needs { ShardSvc } {
+    if sh.downs[d].h2_exs.len() == 0u64 {
+        if sh.closing { sh.downs[d].close_after = true }
+        let at: u64 = sh.now_ms + sh.lim.keep_ms
+        down_due(mut sh, d, at)
+    }
+    down_flush(mut sh, st, d)
+}
+
+priv fn accept_one(mut sh: Shard, st: GatewayState, move fd: std.os.Fd, tls_srv: Option<tls.TlsServer>) needs { ShardSvc } {
+    let peer: u32 = std.os.peer_addr(fd) ?? 0u32
+    let d: u32 = if sh.down_free.len() > 0u64 { sh.down_free.pop() ?? 0u32 } else {
+        sh.downs.push(new_down())
+        sh.wires.push_linear(Option.None)
+        (sh.downs.len() - 1u64).to_u32()
+    }
+    let i: u64 = d.to_u64()
+    sh.open += 1u64
+    let _ = st.active_connections.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    sh.downs[i].peer = peer
+    sh.downs[i].peer_s = format_ipv4_u32(peer)
+    if tls_srv is .Some(srv) {
+        let seed_v: Vec<u8> = std.sys.Random.bytes(32u64) ?? Vec.new<u8>()
+        sh.downs[i].tls = true
+        sh.downs[i].phase = PH_HANDSHAKE
+        if seed_v.len() < 32u64 {
+            sh.downs[i].tls = false
+            sh.downs[i].fd = std.os.into_raw(move fd)
+            down_close(mut sh, st, i)
+            return
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        let k: u64 = 0u64
+        while k < 32u64 { seed[k] = seed_v[k]; k += 1u64 }
+        std.crypto.Wipe.wipe_in_place(mut seed_v)
+        let raw: i32 = std.os.into_raw(move fd)
+        sh.downs[i].fd = raw
+        put_wire(mut sh.wires[i], Option.Some(TlsWire.Hs { hs: tls.io.Handshake.server_manual(srv, move std.os.from_raw(raw), seed) }))
+        let at: u64 = sh.now_ms + HANDSHAKE_MS
+        down_due(mut sh, i, at)
+    } else {
+        sh.downs[i].tls = false
+        sh.downs[i].fd = std.os.into_raw(move fd)
+        sh.downs[i].phase = PH_IDLE
+        let at: u64 = sh.now_ms + sh.lim.header_ms
+        down_due(mut sh, i, at)
+    }
+    down_watch(mut sh, st, i)
+}
+
+// =========================================================================
+// OxidePHP connections
+// =========================================================================
+
+priv fn new_up() -> Up {
+    Up {
+        gen: 1u32, state: UP_FREE, fd: -1i32, watch: 0u8, key: 0u64, node_key: 0u64, ex: NONE, reused: false,
+        got_bytes: false, sent: false, headed: false, keep: true, paused: false, head: std.bytes.Bytes.new(),
+        head_at: 0u64, body_at: 0u64, rx: std.bytes.Bytes.new(), scan: 0u64, framing: BodyFraming.Empty,
+        left: 0u64, dec: http.ChunkedDecoder.new(), deadline_ms: 0u64, started_ns: 0u64,
+    }
+}
+
+pub fn up_watch(mut sh: Shard, u: u64) needs { ShardSvc } {
+    let want: u8 = match sh.ups[u].state {
+        UP_FREE => return,
+        UP_CONNECTING => WATCH_W,
+        UP_IDLE => WATCH_R,
+        _ => (if sh.ups[u].paused { 0u8 } else { WATCH_R }) | (if sh.ups[u].sent { 0u8 } else { WATCH_W }),
+    }
+    let old: u8 = sh.ups[u].watch
+    if old == want { return }
+    let fd: i32 = sh.ups[u].fd
+    let tok: u64 = token_of(sh.ups[u].gen, u.to_u32(), true)
+    if watch_fd(mut sh.poller, fd, tok, old, want) { sh.ups[u].watch = want } else { up_due(mut sh, u, 1u64) }
+}
+
+/// Takes the freshest idle connection for `key`, or a free slot when there is none. `probe` asks
+/// the kernel first whether the runtime has closed it: a request that may not be sent twice cannot
+/// recover from finding out later.
+pub fn up_checkout(mut sh: Shard, key: u64, fresh: bool, probe: bool) -> u32 needs { ShardSvc } {
+    if !fresh {
+        let i: u64 = 0u64
+        while i < sh.pools.len() {
+            if sh.pools[i].key == key {
+                if sh.pools[i].idle.len() == 0u64 { break }
+                let u: u32 = sh.pools[i].idle.pop() ?? NONE
+                if probe && sock_recv(sh.ups[u.to_u64()].fd, mut sh.ups[u.to_u64()].rx, 1u64) != -2i64 {
+                    sh.ups[u.to_u64()].state = UP_BUSY
+                    up_close(mut sh, u.to_u64())
+                    continue
+                }
+                sh.ups[u.to_u64()].reused = true
+                return u
+            }
+            i += 1u64
+        }
+    }
+    if sh.up_free.len() > 0u64 { return sh.up_free.pop() ?? 0u32 }
+    sh.ups.push(new_up())
+    sh.up_nodes.push_linear(Option.None)
+    (sh.ups.len() - 1u64).to_u32()
+}
+
+/// Ends the slot's claim on its node (in-flight accounting feeds the balancer).
+priv fn up_unbind(mut sh: Shard, u: u64) {
+    let n: Option<std.sync.Shared<UpstreamNode>> = std.mem.replace(mut sh.up_nodes[u], Option.None)
+    if move n is .Some(node) {
+        std.sync.Shared.with<UpstreamNode, ()>(node, |nd: UpstreamNode| {
+            let _ = nd.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+        })
+        release_shared_node(move node)
+    }
+    sh.ups[u].ex = NONE
+}
+
+pub fn up_close(mut sh: Shard, u: u64) needs { ShardSvc } {
+    if sh.ups[u].state == UP_FREE { return }
+    if sh.ups[u].state == UP_IDLE {
+        let i: u64 = 0u64
+        while i < sh.pools.len() {
+            if sh.pools[i].key == sh.ups[u].key {
+                let j: u64 = 0u64
+                while j < sh.pools[i].idle.len() {
+                    if sh.pools[i].idle[j].to_u64() == u { let _ = sh.pools[i].idle.remove(j) ?? NONE; break }
+                    j += 1u64
+                }
+                if sh.pools[i].idle.len() == 0u64 { let _ = sh.pools.swap_remove(i) ?? Pool { key: 0u64, idle: Vec.new<u32>() } }
+                break
+            }
+            i += 1u64
+        }
+    }
+    up_unbind(mut sh, u)
+    if sh.ups[u].fd >= 0i32 {
+        let fd: i32 = sh.ups[u].fd
+        if sh.ups[u].watch != 0u8 { let _ = std.sys.Poll.deregister(mut sh.poller, fd) ?? () }
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+    sh.ups[u].gen = if sh.ups[u].gen >= 0xffff_fff0u32 { 1u32 } else { sh.ups[u].gen + 1u32 }
+    sh.ups[u].state = UP_FREE
+    sh.ups[u].fd = -1i32
+    sh.ups[u].watch = 0u8
+    sh.ups[u].reused = false
+    sh.ups[u].deadline_ms = 0u64
+    recycle(mut sh.ups[u].rx)
+    recycle(mut sh.ups[u].head)
+    sh.up_free.push(u.to_u32())
+}
+
+/// Returns a connection whose exchange is complete to the pool, or closes it.
+pub fn up_park(mut sh: Shard, u: u64, idle_ms: u64, max_idle: u64) needs { ShardSvc } {
+    if !sh.ups[u].keep || !sh.ups[u].sent || sh.ups[u].rx.len() > 0u64 || sh.closing || idle_ms == 0u64 || max_idle == 0u64 {
+        up_close(mut sh, u)
+        return
+    }
+    let key: u64 = sh.ups[u].key
+    let at: u64 = 0u64
+    while at < sh.pools.len() && sh.pools[at].key != key { at += 1u64 }
+    if at == sh.pools.len() { sh.pools.push(Pool { key, idle: Vec.new<u32>() }) }
+    if sh.pools[at].idle.len() >= max_idle {
+        up_close(mut sh, u)
+        return
+    }
+    up_unbind(mut sh, u)
+    sh.ups[u].state = UP_IDLE
+    sh.ups[u].paused = false
+    recycle(mut sh.ups[u].rx)
+    recycle(mut sh.ups[u].head)
+    sh.pools[at].idle.push(u.to_u32())
+    let due: u64 = sh.now_ms + idle_ms
+    up_due(mut sh, u, due)
+    up_watch(mut sh, u)
+}
+
+/// Writes the request head and body. `false` when the connection failed.
+pub fn up_send(mut sh: Shard, u: u64) -> bool needs { ShardSvc } {
+    let e: u64 = sh.ups[u].ex.to_u64()
+    loop {
+        let ha: u64 = sh.ups[u].head_at
+        let hl: u64 = sh.ups[u].head.len()
+        let ba: u64 = sh.ups[u].body_at
+        let bl: u64 = sh.exs[e].body.len()
+        if ha == hl && ba == bl {
+            sh.ups[u].sent = true
+            return true
+        }
+        let n: i64 = sock_send2(sh.ups[u].fd, sh.ups[u].head.view_range(ha, hl), sh.exs[e].body.view_range(ba, bl))
+        if n == -2i64 { return true }
+        if n <= 0i64 { return false }
+        let from_head: u64 = std.num.min<u64>(n.to_u64(), hl - ha)
+        sh.ups[u].head_at += from_head
+        sh.ups[u].body_at += n.to_u64() - from_head
+    }
+}
+
+priv fn up_event(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, u: u64, ev: std.sys.PollEvent) needs { ShardSvc } {
+    let gen: u32 = sh.ups[u].gen
+    if sh.ups[u].state == UP_CONNECTING {
+        let f: std.os.Fd = std.os.from_raw(sh.ups[u].fd)
+        let ok: bool = try { std.sys.Net.connect_finish(f)?; true } catch { _ => false }
+        let _ = std.os.into_raw(move f)
+        if !ok {
+            up_failed(mut sh, st, snap, u, UpFail.Connect)
+            return
+        }
+        sh.ups[u].state = UP_BUSY
+        sh.ups[u].deadline_ms = 0u64
+        if !up_send(mut sh, u) {
+            up_failed(mut sh, st, snap, u, UpFail.Died)
+            return
+        }
+        up_watch(mut sh, u)
+        return
+    }
+    let write_failed: bool = false
+    if ev.writable && !sh.ups[u].sent { write_failed = !up_send(mut sh, u) }
+    if ev.readable || ev.hangup || ev.error || write_failed {
+        // Read even after a failed write: OxidePHP may have answered early (413, 503) and closed.
+        let rounds: u64 = 0u64
+        while rounds < READ_ROUNDS {
+            rounds += 1u64
+            let n: i64 = sock_recv(sh.ups[u].fd, mut sh.ups[u].rx, READ_CHUNK)
+            if n == -2i64 {
+                if write_failed { up_failed(mut sh, st, snap, u, UpFail.Died); return }
+                break
+            }
+            if n <= 0i64 { up_eof(mut sh, st, snap, u); return }
+            sh.ups[u].got_bytes = true
+            up_bytes(mut sh, st, snap, u)
+            if sh.ups[u].gen != gen || sh.ups[u].state != UP_BUSY { return }
+            if sh.ups[u].paused || n.to_u64() < READ_CHUNK { break }
+        }
+    }
+    up_watch(mut sh, u)
+}
+
+// =========================================================================
+// The loop
+// =========================================================================
+
+priv fn limits_of(snap: RuntimeSnapshot, admin: bool) -> Limits {
+    Limits {
+        header_ms: std.num.max<u64>(snap.config.server.header_read_timeout_secs, 1u64) * 1000u64,
+        keep_ms: std.num.max<u64>(snap.config.server.keepalive_timeout_secs, 1u64) * 1000u64,
+        request_ms: std.num.max<u64>(snap.config.server.request_timeout_secs, 1u64) * 1000u64,
+        max_body: if admin { 1_048_576u64 } else { snap.config.server.max_body_bytes },
+    }
+}
+
+/// Runs `f` with the snapshot exchange `ei` started under, so a reload never changes a running request.
+priv fn sweep(mut sh: Shard, st: GatewayState, snaps: Vec<Option<std.sync.Shared<RuntimeSnapshot>>>) needs { ShardSvc } {
+    let now: u64 = sh.now_ms
+    sh.next_due_ms = 0xffff_ffff_ffffu64
+    let i: u64 = 0u64
+    while i < sh.downs.len() {
+        let at: u64 = sh.downs[i].deadline_ms
+        if at > 0u64 && sh.downs[i].phase != PH_FREE {
+            if now >= at {
+                let ph: u8 = sh.downs[i].phase
+                if (ph == PH_HEAD || ph == PH_BODY) && !sh.downs[i].close_after {
+                    let e: u32 = sh.downs[i].ex
+                    sh.downs[i].ex = NONE
+                    if e != NONE { ex_discard(mut sh, e) }
+                    down_refuse(mut sh, st, i, 408u16)
+                } else {
+                    down_close(mut sh, st, i)
+                }
+            } else {
+                note_due(mut sh, at)
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < sh.ups.len() {
+        let at: u64 = sh.ups[i].deadline_ms
+        if at > 0u64 && sh.ups[i].state != UP_FREE {
+            if now < at {
+                note_due(mut sh, at)
+            } else if sh.ups[i].ex == NONE {
+                up_close(mut sh, i)
+            } else {
+                sh.ups[i].deadline_ms = 0u64
+                let slot: u64 = sh.exs[sh.ups[i].ex.to_u64()].snap
+                if snaps[slot] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { up_failed(mut sh, st, snap, i, UpFail.Connect) })
+                }
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < sh.exs.len() {
+        if sh.exs[i].state != EX_FREE {
+            let hedge: u64 = sh.exs[i].hedge_at_ms
+            let dl: u64 = sh.exs[i].deadline_ms
+            if (hedge > 0u64 && now >= hedge) || (dl > 0u64 && now >= dl) {
+                if snaps[sh.exs[i].snap] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { ex_timer(mut sh, st, snap, i.to_u32()) })
+                }
+            }
+            if sh.exs[i].state != EX_FREE {
+                note_due(mut sh, sh.exs[i].hedge_at_ms)
+                note_due(mut sh, sh.exs[i].deadline_ms)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn install_snapshot(
+    mut sh: Shard,
+    st: GatewayState,
+    mut snaps: Vec<Option<std.sync.Shared<RuntimeSnapshot>>>,
+) {
+    let fresh: std.sync.Shared<RuntimeSnapshot> = gateway_load_snapshot(st)
+    sh.lim = std.sync.Shared.with<RuntimeSnapshot, Limits>(fresh, |s: RuntimeSnapshot| -> Limits { limits_of(s, sh.admin) })
+    let i: u64 = 0u64
+    while i < snaps.len() && snaps[i] is .Some(_) { i += 1u64 }
+    if i == snaps.len() {
+        snaps.push_linear(Option.Some(move fresh))
+        sh.snap_refs.push(0u64)
+    } else {
+        let old: Option<std.sync.Shared<RuntimeSnapshot>> = std.mem.replace(mut snaps[i], Option.Some(move fresh))
+        if move old is .Some(o) { release_shared_snapshot(move o) }
+    }
+    sh.cur_slot = i
+}
+
+priv fn drop_old_snapshots(sh: Shard, mut snaps: Vec<Option<std.sync.Shared<RuntimeSnapshot>>>) {
+    let i: u64 = 0u64
+    while i < snaps.len() {
+        if i != sh.cur_slot && sh.snap_refs[i] == 0u64 {
+            let old: Option<std.sync.Shared<RuntimeSnapshot>> = std.mem.replace(mut snaps[i], Option.None)
+            if move old is .Some(s) { release_shared_snapshot(move s) }
+        }
+        i += 1u64
+    }
+}
+
+priv fn submit_jobs(
+    mut sh: Shard,
+    st: GatewayState,
+    snaps: Vec<Option<std.sync.Shared<RuntimeSnapshot>>>,
+    jobs: std.sync.Channel<Job>,
+) {
+    if sh.jobs.len() == 0u64 { return }
+    let list: Vec<JobReq> = std.mem.replace(mut sh.jobs, Vec.new<JobReq>())
+    for req in list {
+        if snaps[req.snap_slot] is .Some(s) {
+            if jobs.try_send(Job { snap: s.share(), req: req.clone() }) is .Err(e) {
+                match move e {
+                    .Full { item } => release_job(move item),
+                    .Closed { item } => release_job(move item),
+                }
+                let kind: Option<MailKind> = match req.kind {
+                    JobKind.RedisGet { .. } => Option.Some(MailKind.RedisDone { result: RedisLookupResult.Error { message: "Redis queue is full" } }),
+                    JobKind.JwksRefresh => Option.Some(MailKind.JwksDone),
+                    JobKind.RedisPut { .. } => Option.None,
+                }
+                if kind is .Some(k) { hub_post(st.hub, Mail { to: req.reply, kind: k }) }
+            }
+        }
+    }
+}
+
+/// Serves one listener until `stop` is set and its connections have drained.
+/// Takes over the listener behind `lraw` and closes it.
+pub fn run_shard(
+    lraw: i32,
+    st: GatewayState,
+    stop: std.sync.Atomic<bool>,
+    jobs: std.sync.Channel<Job>,
+    tls_pem: Option<LoadedTlsPem>,
+    admin: bool,
+    max_conns: u64,
+    drain_ms: u64,
+) needs { ShardSvc } {
+    let popt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
+    let .Some(poller) = move popt else {
+        std.sys.Net.close_quiet(move std.os.from_raw(lraw))
+        log_warn(st.log_json, "Could not open a poller for a gateway worker")
+        return
+    }
+    let wopt: Option<std.sys.Waker> = try { Option.Some(poller.waker(std.sys.Token { raw: TOK_WAKE })?) } catch { _ => Option.None }
+    let .Some(waker) = move wopt else {
+        std.sys.Net.close_quiet(move std.os.from_raw(lraw))
+        let _ = std.sys.Poll.close(mut poller) ?? ()
+        return
+    }
+    let id: u32 = hub_join(st.hub, move waker)
+    let tls_srv: Option<tls.TlsServer> = match tls_pem {
+        .Some(pem) => try { Option.Some(build_tls_server_from_pem(pem.cert_bytes.view_of(), pem.key_bytes.view_of())?) } catch { _ => Option.None },
+        .None => Option.None,
+    }
+    let dates: http.DateCache = http.DateCache.new()
+    let clock: http.Now = dates.now()
+    let sh: Shard = Shard {
+        id, admin, poller: move poller,
+        downs: Vec.new<Down>(), down_free: Vec.new<u32>(), wires: Vec.new_linear<Option<TlsWire>>(),
+        exs: Vec.new<Ex>(), ex_free: Vec.new<u32>(),
+        ups: Vec.new<Up>(), up_free: Vec.new<u32>(), up_nodes: Vec.new_linear<Option<std.sync.Shared<UpstreamNode>>>(),
+        pools: Vec.new<Pool>(), again: Vec.new<u32>(), reap: Vec.new<Orphan>(), jobs: Vec.new<JobReq>(),
+        cur_slot: 0u64, snap_refs: Vec.new<u64>(),
+        lim: Limits { header_ms: 1u64, keep_ms: 1u64, request_ms: 1u64, max_body: 0u64 },
+        now_ns: std.sys.Clock.now(), now_ms: clock.ms, date: clock.date, next_due_ms: 0xffff_ffff_ffffu64,
+        open: 0u64, closing: false, scratch: std.bytes.Bytes.new(),
+    }
+    let snaps: Vec<Option<std.sync.Shared<RuntimeSnapshot>>> = Vec.new_linear<Option<std.sync.Shared<RuntimeSnapshot>>>()
+    let epoch: u64 = st.snap_epoch.load(std.sync.Ordering.Acquire)
+    install_snapshot(mut sh, st, mut snaps)
+
+    let listening: bool = watch_fd(mut sh.poller, lraw, TOK_LISTEN, 0u8, WATCH_R)
+    let accept_resume_ms: u64 = 0u64
+    let listener_open: bool = true
+    let give_up_ms: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(512u64)
+
+    loop {
+        let seen: u64 = st.snap_epoch.load(std.sync.Ordering.Acquire)
+        if seen != epoch {
+            epoch = seen
+            install_snapshot(mut sh, st, mut snaps)
+        }
+
+        let mail: Vec<Mail> = hub_take(st.hub, id)
+        for m in mail {
+            let e: u64 = m.to.ex.to_u64()
+            if e < sh.exs.len() && sh.exs[e].gen == m.to.gen && sh.exs[e].state != EX_FREE {
+                if snaps[sh.exs[e].snap] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { ex_mail(mut sh, st, snap, m.to.ex, m.kind) })
+                }
+            }
+        }
+
+        if sh.now_ms >= sh.next_due_ms { sweep(mut sh, st, snaps) }
+
+        let reap: Vec<Orphan> = std.mem.replace(mut sh.reap, Vec.new<Orphan>())
+        for o in reap {
+            let ei: u32 = o.ex
+            let e: u64 = ei.to_u64()
+            if sh.exs[e].gen == o.gen && sh.exs[e].state != EX_FREE {
+                if snaps[sh.exs[e].snap] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { ex_abandon(mut sh, st, snap, ei) })
+                }
+            }
+        }
+
+        let again: Vec<u32> = std.mem.replace(mut sh.again, Vec.new<u32>())
+        if again.len() > 0u64 {
+            if snaps[sh.cur_slot] is .Some(s) {
+                std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| {
+                    for d in again {
+                        if sh.downs[d.to_u64()].phase == PH_IDLE {
+                            down_advance(mut sh, st, snap, d.to_u64())
+                            down_watch(mut sh, st, d.to_u64())
+                        }
+                    }
+                })
+            }
+        }
+        submit_jobs(mut sh, st, snaps, jobs)
+        if snaps.len() > 1u64 { drop_old_snapshots(sh, mut snaps) }
+
+        if !sh.closing && stop.load(std.sync.Ordering.Acquire) {
+            sh.closing = true
+            give_up_ms = sh.now_ms + drain_ms
+            if listening { let _ = watch_fd(mut sh.poller, lraw, TOK_LISTEN, WATCH_R, 0u8); listening = false }
+            std.sys.Net.close_quiet(move std.os.from_raw(lraw))
+            listener_open = false
+            let i: u64 = 0u64
+            while i < sh.downs.len() {
+                let ph: u8 = sh.downs[i].phase
+                if ph == PH_IDLE || ph == PH_HANDSHAKE {
+                    down_close(mut sh, st, i)
+                } else if ph == PH_H2 {
+                    let held: Option<http.H2Conn> = std.mem.replace(mut sh.downs[i].h2, Option.None)
+                    if move held is .Some(c) {
+                        c.drain(mut sh.downs[i].tx)
+                        sh.downs[i].h2 = Option.Some(move c)
+                    }
+                    h2_settle(mut sh, st, i)
+                }
+                i += 1u64
+            }
+            i = 0u64
+            while i < sh.ups.len() {
+                if sh.ups[i].state == UP_IDLE { up_close(mut sh, i) }
+                i += 1u64
+            }
+        }
+        if sh.closing && (sh.open == 0u64 || sh.now_ms >= give_up_ms || st.abort.load(std.sync.Ordering.Acquire)) && sh.reap.len() == 0u64 { break }
+
+        if listener_open && !listening && sh.now_ms >= accept_resume_ms {
+            listening = watch_fd(mut sh.poller, lraw, TOK_LISTEN, 0u8, WATCH_R)
+        }
+
+        let wait_ms: u64 = if sh.again.len() > 0u64 || sh.reap.len() > 0u64 { 0u64 } else {
+            let until: u64 = if sh.next_due_ms > sh.now_ms { sh.next_due_ms - sh.now_ms } else { 1u64 }
+            std.num.min<u64>(until, MAX_WAIT_MS)
+        }
+        let n_ev: u64 = std.sys.Poll.wait(mut sh.poller, mut events, Option.Some(wait_ms * 1_000_000u64)) ?? 0u64
+        clock = dates.now()
+        sh.now_ns = std.sys.Clock.now()
+        sh.now_ms = clock.ms
+        sh.date = clock.date
+
+        let i: u64 = 0u64
+        while i < n_ev {
+            let ev: std.sys.PollEvent = events[i]
+            i += 1u64
+            let raw: u64 = ev.token.raw
+            if raw == TOK_WAKE { continue }
+            if raw == TOK_LISTEN {
+                let budget: u64 = ACCEPT_BUDGET
+                while listener_open && budget > 0u64 {
+                    budget -= 1u64
+                    let lf: std.os.Fd = std.os.from_raw(lraw)
+                    let why: i64 = 0i64
+                    let got: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { err => { why = io_code(err); Option.None } }
+                    let _ = std.os.into_raw(move lf)
+                    match move got {
+                        .Some(cfd) => {
+                            if st.active_connections.value.load(std.sync.Ordering.Relaxed) >= max_conns {
+                                std.sys.Net.close_quiet(move cfd)
+                            } else {
+                                accept_one(mut sh, st, move cfd, tls_srv)
+                            }
+                        },
+                        .None => {
+                            if why == -1i64 {
+                                // Out of descriptors: a level-triggered listener would spin.
+                                let _ = watch_fd(mut sh.poller, lraw, TOK_LISTEN, WATCH_R, 0u8)
+                                listening = false
+                                accept_resume_ms = sh.now_ms + 100u64
+                            }
+                            break
+                        },
+                    }
+                }
+                continue
+            }
+            let gen: u32 = (raw >> 32u64).to_u32()
+            let idx: u64 = raw & 0x7fff_ffffu64
+            if (raw & UP_BIT) != 0u64 {
+                if sh.ups[idx].gen != gen || sh.ups[idx].state == UP_FREE { continue }
+                if sh.ups[idx].ex == NONE {
+                    // Idle: any readiness means the runtime closed it or broke the protocol.
+                    up_close(mut sh, idx)
+                    continue
+                }
+                if snaps[sh.exs[sh.ups[idx].ex.to_u64()].snap] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { up_event(mut sh, st, snap, idx, ev) })
+                }
+            } else {
+                if sh.downs[idx].gen != gen || sh.downs[idx].phase == PH_FREE { continue }
+                if snaps[sh.cur_slot] is .Some(s) {
+                    std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { down_event(mut sh, st, snap, idx, ev) })
+                }
+            }
+        }
+    }
+
+    // Whatever is still open missed the drain deadline.
+    let i: u64 = 0u64
+    while i < sh.downs.len() { down_close(mut sh, st, i); i += 1u64 }
+    i = 0u64
+    while i < sh.exs.len() {
+        if sh.exs[i].state != EX_FREE {
+            if snaps[sh.exs[i].snap] is .Some(s) {
+                std.sync.Shared.with<RuntimeSnapshot, ()>(s, |snap: RuntimeSnapshot| { ex_abandon(mut sh, st, snap, i.to_u32()) })
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < sh.ups.len() { up_close(mut sh, i); i += 1u64 }
+    hub_leave(st.hub, id)
+    if listener_open { std.sys.Net.close_quiet(move std.os.from_raw(lraw)) }
+    let _ = std.sys.Poll.close(mut sh.poller) ?? ()
+    let Shard { wires, up_nodes, .. } = move sh
+    Vec.drain_with<Option<TlsWire>>(move wires, |move w: Option<TlsWire>| {
+        match move w {
+            .Some(TlsWire.Hs { hs }) => hs.close(),
+            .Some(TlsWire.Open { s }) => s.close(),
+            .None => (),
+        }
+    })
+    Vec.drain_with<Option<std.sync.Shared<UpstreamNode>>>(move up_nodes, |move n: Option<std.sync.Shared<UpstreamNode>>| {
+        if move n is .Some(x) { release_shared_node(move x) }
+    })
+    Vec.drain_with<Option<std.sync.Shared<RuntimeSnapshot>>>(move snaps, |move s: Option<std.sync.Shared<RuntimeSnapshot>>| {
+        if move s is .Some(x) { release_shared_snapshot(move x) }
+    })
+    if move tls_srv is .Some(t) { t.close() }
+}

@@ -1,0 +1,357 @@
+namespace oxide_gateway
+
+// Helpers for the tests only: a small blocking HTTP/1 server side, a TLS poll
+// helper and an HTTP/2 client. The gateway itself never calls these.
+
+pub fn send_all_deadline_srv(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let total: u64 = data.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "write timeout")
+        }
+        let f: std.os.Fd = std.os.from_raw(raw_fd)
+        let n_res: i64 = try {
+            std.sys.Net.send_from(f, data, sent)?.to_i64()
+        } catch {
+            err => {
+                match err.kind {
+                    std.sys.IoKind.WouldBlock => -2i64,
+                    std.sys.IoKind.Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 },
+                    _ => -1i64,
+                }
+            },
+        }
+        let _ = std.os.into_raw(move f)
+        if n_res > 0i64 {
+            sent += n_res.to_u64()
+        } else if n_res == -2i64 {
+            let rem_ns: u64 = if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 1u64 }
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+            std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
+            let nw: u64 = std.sys.Poll.wait(mut poller, mut evs, Option.Some(rem_ns))?
+            if nw == 0u64 { fail std.sys.io(std.sys.IoKind.TimedOut, "write timeout") }
+        } else {
+            fail std.sys.io(std.sys.IoKind.BrokenPipe, "write error")
+        }
+    }
+}
+
+pub fn recv_some_srv(raw_fd: i32, mut rx: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return -1i64 }
+        let f: std.os.Fd = std.os.from_raw(raw_fd)
+        let n_res: i64 = try {
+            std.sys.Net.recv_upto(f, mut rx, max_bytes)?.to_i64()
+        } catch {
+            err => match err.kind {
+                std.sys.IoKind.WouldBlock => -2i64,
+                std.sys.IoKind.Other { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 },
+                _ => -1i64,
+            },
+        }
+        let _ = std.os.into_raw(move f)
+        if n_res >= 0i64 { return n_res }
+        if n_res == -2i64 {
+            let rem_ns: u64 = std.num.min<u64>(deadline_ns - now, 250_000_000u64)
+            let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return -1i64 }
+            let reg_ok: bool = try {
+                std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                _ => false,
+            }
+            if !reg_ok {
+                let _ = std.sys.Poll.close(mut poller) ?? ()
+                return -1i64
+            }
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
+            let _ = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(rem_ns))?; () } catch { _ => () }
+            let _ = std.sys.Poll.close(mut poller) ?? ()
+            continue
+        }
+        return -1i64
+    }
+}
+
+pub fn poll_tls_fd(fd: std.os.BorrowedFd, want_write: bool, timeout_ns: u64) -> bool
+    needs { std.sys.Poll }
+{
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return false }
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok: bool = try {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)?
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
+        let _ = std.sys.Poll.wait(mut poller, mut evs, Option.Some(timeout_ns))?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    ok
+}
+
+pub fn tls_stream_send_all(move stream: tls.io.Stream, data: [u8], deadline_ns: u64) -> (tls.io.Stream, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if data.len() == 0u64 { return (move stream, true) }
+    let (s, fl) = stream.write(data)
+    match move fl {
+        tls.io.Flow.Failed { .. } | tls.io.Flow.Ended => return (move s, false),
+        _ => (),
+    }
+    while s.wants_write() {
+        if std.sys.Clock.now() >= deadline_ns { return (move s, false) }
+        match s.flush() {
+            tls.io.Flush.Done => break,
+            tls.io.Flush.Failed { .. } => return (move s, false),
+            tls.io.Flush.Pending => {
+                let rem: u64 = std.num.min<u64>(deadline_ns - std.sys.Clock.now(), 200_000_000u64)
+                let _ = poll_tls_fd(s.borrow_fd(), true, rem)
+            },
+        }
+    }
+    (move s, true)
+}
+
+pub fn split_path_and_query_str(target: str) -> (str, Option<str>) {
+    match find_byte_from(target.clone(), 63u8, 0u64) {
+        .Some(q) => {
+            let p: str = target[0u64..q]
+            let qs: str = target[(q + 1u64)..target.len()]
+            (if p.len() == 0u64 { "/" } else { p.clone() }, Option.Some(qs.clone()))
+        },
+        .None => (if target.len() == 0u64 { "/" } else { target.clone() }, Option.None),
+    }
+}
+
+pub fn parse_raw_header_lines(raw: [u8]) -> Vec<HeaderPair> {
+    let s: str = std.text.from_utf8_lossy(raw)
+    let lines: Vec<str> = split_byte(s, 10u8)
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(lines.len())
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = trim_ascii(lines[i].clone())
+        i += 1u64
+        if line.len() == 0u64 { continue }
+        let .Some(colon) = find_byte_from(line.clone(), 58u8, 0u64) else { continue }
+        let nm: str = to_ascii_lower(trim_ascii(line[0u64..colon].clone()))
+        let vl: str = trim_ascii(line[(colon + 1u64)..line.len()].clone())
+        out.push(HeaderPair { name: nm, value: vl })
+    }
+    out
+}
+
+pub enum H1ParseStep {
+    More,
+    Refused { status: u16 },
+    Ready { req: InboundRequest, consumed: u64, keep_alive: bool },
+}
+
+pub fn try_parse_h1_request(rx: [u8], max_body_bytes: u64) -> H1ParseStep {
+    let limits: http.ConnLimits = http.ConnLimits {
+        max_head: 16384u64,
+        max_headers: 64u64,
+        max_body: max_body_bytes,
+    }
+    let scan: u64 = 0u64
+    match http.next_head(rx, mut scan, limits) {
+        http.HeadStep.More => H1ParseStep.More,
+        http.HeadStep.Refused { status, .. } => H1ParseStep.Refused { status: if status > 0u16 { status } else { 400u16 } },
+        http.HeadStep.Whole { head, end } => {
+            let method: str = http.method_name(head.method)
+            let target: str = http.target(rx, head)
+            let (path, query) = split_path_and_query_str(target)
+            let hstart: u64 = head.headers.off.to_u64()
+            let hend: u64 = hstart + head.headers.len.to_u64()
+            let headers: Vec<HeaderPair> = if hstart <= hend && hend <= rx.len() {
+                parse_raw_header_lines(rx[hstart..hend])
+            } else {
+                Vec.new()
+            }
+            if head.chunked {
+                let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+                let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
+                let c_res: Result<u64, u16> = try {
+                    Result.Ok(dec.feed(rx[end..rx.len()], mut decoded)?)
+                } catch {
+                    _ => Result.Err(400u16),
+                }
+                match c_res {
+                    Result.Err(st) => H1ParseStep.Refused { status: st },
+                    Result.Ok(used) => {
+                        if decoded.len() > max_body_bytes {
+                            return H1ParseStep.Refused { status: 413u16 }
+                        }
+                        if !dec.is_done() {
+                            return H1ParseStep.More
+                        }
+                        let body: Vec<u8> = decoded.view_of().to_vec()
+                        H1ParseStep.Ready {
+                            req: InboundRequest { method, path, query, headers, body },
+                            consumed: end + used,
+                            keep_alive: head.keep_alive,
+                        }
+                    },
+                }
+            } else {
+                if head.content_length > max_body_bytes {
+                    return H1ParseStep.Refused { status: 413u16 }
+                }
+                if rx.len() - end < head.content_length {
+                    return H1ParseStep.More
+                }
+                let bend: u64 = end + head.content_length
+                let body: Vec<u8> = if end < bend { rx[end..bend].to_vec() } else { Vec.new() }
+                H1ParseStep.Ready {
+                    req: InboundRequest { method, path, query, headers, body },
+                    consumed: bend,
+                    keep_alive: head.keep_alive,
+                }
+            }
+        },
+    }
+}
+
+pub fn write_gateway_response_h1(mut tx: std.bytes.Bytes, resp: GatewayResponse, close: bool) {
+    tx.push_str("HTTP/1.1 ${resp.status} ${reason_phrase(resp.status)}\r\n")
+    let has_cl: bool = false
+    let i: u64 = 0u64
+    while i < resp.headers.len() {
+        let nm: str = resp.headers[i].name.clone()
+        let vl: str = resp.headers[i].value.clone()
+        i += 1u64
+        if eq_ci(nm.clone(), HDR_CONTENT_LENGTH) { has_cl = true }
+        if !eq_ci(nm.clone(), HDR_CONNECTION) && !eq_ci(nm.clone(), HDR_TRANSFER_ENCODING) {
+            tx.push_str("$nm: $vl\r\n")
+        }
+    }
+    let no_body_st: bool = resp.status == 204u16 || resp.status == 304u16 || (resp.status >= 100u16 && resp.status < 200u16)
+    if !has_cl && !no_body_st {
+        tx.push_str("content-length: ${resp.body.len()}\r\n")
+    }
+    if close {
+        tx.push_str("connection: close\r\n")
+    } else {
+        tx.push_str("connection: keep-alive\r\n")
+    }
+    tx.push_str("\r\n")
+    if !no_body_st && resp.body.len() > 0u64 {
+        tx.push_bytes(resp.body.view_of())
+    }
+}
+
+/// One request on its own HTTP/2 connection (prior knowledge).
+pub fn h2_client_request(port: u16, method: str, path: str, headers: Vec<HeaderPair>, body: Vec<u8>, timeout_ms: u64) -> UpstreamResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError }
+{
+    let deadline: u64 = monotonic_ns() + timeout_ms * 1_000_000u64
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: http.LOOPBACK }, port }, Option.None)?)
+    } catch { _ => Option.None }
+    let .Some(fd) = move fd_opt else { fail UpstreamSendError.Connect { message: "connect" } }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; () } catch { _ => () }
+    let raw: i32 = std.os.into_raw(move fd)
+    defer std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    let cfg: http.H2Config = http.H2Config {
+        max_streams: 128u32,
+        max_body: 4u64 * 1024u64 * 1024u64,
+        max_send_body: 4u64 * 1024u64 * 1024u64,
+        max_buffered: 8u64 * 1024u64 * 1024u64,
+        max_send_buffered: 8u64 * 1024u64 * 1024u64,
+        initial_stream_window: 512u32 * 1024u32,
+        connection_window: 1024u32 * 1024u32,
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    let c: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut tx)
+    let fields: Vec<http.H2Field> = Vec.new<http.H2Field>()
+    fields.push(http.H2Field { name: std.bytes.of_str(":method"), value: std.bytes.of_str(method), never_index: false })
+    fields.push(http.H2Field { name: std.bytes.of_str(":scheme"), value: std.bytes.of_str("http"), never_index: false })
+    fields.push(http.H2Field { name: std.bytes.of_str(":authority"), value: std.bytes.of_str("127.0.0.1:$port"), never_index: false })
+    fields.push(http.H2Field { name: std.bytes.of_str(":path"), value: std.bytes.of_str(path), never_index: false })
+    let i: u64 = 0u64
+    while i < headers.len() {
+        fields.push(http.H2Field { name: std.bytes.of_str(to_ascii_lower(headers[i].name.clone())), value: std.bytes.of_str(headers[i].value.clone()), never_index: false })
+        i += 1u64
+    }
+    let msg: http.H2Message = http.H2Message { headers: fields, body: body.clone(), trailers: Vec.new() }
+    let sid_res: Result<u32, bool> = try { Result.Ok(c.request(move msg, mut tx)?) } catch { _ => Result.Err(true) }
+    let Result.Ok(sid) = sid_res else { fail UpstreamSendError.Protocol { message: "h2 request" } }
+    loop {
+        if tx.len() > 0u64 {
+            let ok: bool = try { send_all_deadline_srv(raw, tx, deadline)?; true } catch { _ => false }
+            tx.clear()
+            if !ok { fail UpstreamSendError.Connect { message: "h2 send" } }
+        }
+        let ev: Result<Option<http.H2Event>, bool> = try { Result.Ok(c.receive(rx.view_of(), mut at, mut tx)?) } catch { _ => Result.Err(true) }
+        match ev {
+            Result.Err(_) => fail UpstreamSendError.Protocol { message: "h2 frame" },
+            Result.Ok(.Some(http.H2Event.Message { stream, message })) => {
+                if stream == sid {
+                    let status: u16 = 0u16
+                    let out: Vec<HeaderPair> = Vec.new<HeaderPair>()
+                    let k: u64 = 0u64
+                    while k < message.headers.len() {
+                        let nm: str = std.text.from_utf8_lossy(message.headers[k].name.view_of())
+                        let vl: str = std.text.from_utf8_lossy(message.headers[k].value.view_of())
+                        k += 1u64
+                        if nm == ":status" {
+                            status = (parse_u64_simple(vl) ?? 0u64).to_u16()
+                        } else {
+                            out.push(HeaderPair { name: nm, value: vl })
+                        }
+                    }
+                    return UpstreamResponse { status, headers: out, body: message.body.clone() }
+                }
+                continue
+            },
+            Result.Ok(.Some(http.H2Event.Reset { stream, code })) => {
+                if stream == sid { fail UpstreamSendError.Protocol { message: "h2 reset $code" } }
+                continue
+            },
+            Result.Ok(.Some(http.H2Event.GoAway { .. })) => fail UpstreamSendError.Connect { message: "h2 goaway" },
+            Result.Ok(.Some(_)) => continue,
+            Result.Ok(.None) => (),
+        }
+        if tx.len() > 0u64 { continue }
+        if monotonic_ns() >= deadline { fail UpstreamSendError.Timeout }
+        let n: i64 = recv_some_srv(raw, mut rx, 16384u64, deadline)
+        if n == 0i64 { fail UpstreamSendError.Connect { message: "h2 eof" } }
+    }
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 202u16 { "Accepted" }
+    else if status == 204u16 { "No Content" }
+    else if status == 301u16 { "Moved Permanently" }
+    else if status == 302u16 { "Found" }
+    else if status == 304u16 { "Not Modified" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 408u16 { "Request Timeout" }
+    else if status == 413u16 { "Content Too Large" }
+    else if status == 429u16 { "Too Many Requests" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 502u16 { "Bad Gateway" }
+    else if status == 503u16 { "Service Unavailable" }
+    else if status == 504u16 { "Gateway Timeout" }
+    else { "OK" }
+}

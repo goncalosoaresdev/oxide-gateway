@@ -38,7 +38,7 @@ docker run --rm -e GATEWAY_SECRET=dev-secret oxide-gateway:dev --check-config
 - `src/cli.blood`: CLI flags and `OXIDE_GATEWAY_*` / `OXIDE_LOG_FORMAT` environment parser.
 - `src/config.blood`: Declarative TOML config schema (`pkg/toml`), `${VAR}` / `${VAR:-default}` interpolation, and fail-fast validation.
 - `src/router.blood`: O(1) exact + O(path-depth) segment Radix Trie router with `u16` method bitmask.
-- `src/upstream.blood`: Persistent HTTP/1.1 & striped HTTP/2 (`h2c`) upstream pools (TCP & `unix://` UDS), active `/healthz` OxidePHP drain detection, `/_oxide/stats` telemetry scraping, Peak-EWMA + saturation load balancing, dynamic DNS discovery, and circuit breaker.
+- `src/upstream.blood`: OxidePHP nodes and clusters: load balancing, health and drain state, circuit breaker, DNS, and the blocking client used by probes only.
 - `src/jwt.blood`: Pure-Blood local JWT/JWKS verifier (`HS256/384/512`, `RS256/384/512`, `ES256/384`, `EdDSA`).
 - `src/redis_cache.blood`: Native `pkg/redis` auth lookup, write-through, and Pub/Sub invalidation.
 - `src/auth.blood`: 3-tier auth engine (BLAKE3 `ShardedCache` + singleflight, JWT, Redis, upstream fallback), anti-spoofing header stripping, and HMAC-SHA256 signing.
@@ -47,11 +47,16 @@ docker run --rm -e GATEWAY_SECRET=dev-secret oxide-gateway:dev --check-config
 - `src/cors.blood`: Declarative edge CORS preflight and response header injection.
 - `src/metrics.blood`: 12-bucket OxidePHP-aligned Prometheus latency histograms.
 - `src/tls.blood`: Pure-Blood TLS 1.3 PEM loading and ALPN (`h2` + `http/1.1`) setup.
-- `src/proxy.blood`: Request pipeline, header sanitization, retries, speculative hedging with task cancellation, and buffering/compression.
-- `src/server.blood`: Public & admin listeners, HTTP/1.1 + `h2c` + TLS 1.3 connection handlers, `SO_REUSEPORT` workers, graceful `SIGTERM` drain, `SIGHUP` / HTTP live reload, `/_oxide/stats`, and `/metrics`.
+- `src/shard.blood`: The event loop, one per core: client connections, OxidePHP connections and their pool, timers, reload and drain. Nothing here may block.
+- `src/pipeline.blood`: The life of one request on a shard: routing, auth, rate limit, cache, upstream attempts, streaming.
+- `src/flight.blood`: Coalescing across shards, their mailboxes, and the workers that run blocking jobs (Redis, JWKS).
+- `src/wire.blood`: HTTP/1.1 response parsing, header blocks, trusted-proxy addresses.
+- `src/proxy.blood`: The immutable snapshot of a loaded config that requests run under.
+- `src/server.blood`: Start-up, listeners, signals, live reload, background health checks, admin endpoints and `/metrics`.
 - `src/pgo.blood`: Self-contained `--pgo-train` workload for 2-pass LLVM PGO release builds.
 - `src/main.blood`: CLI entrypoint (`oxide-gateway`), `--check-config`, and cgroup CPU detection.
-- `src/gateway_tests.blood`: Unit and live end-to-end integration tests.
+- `src/gateway_tests.blood`, `src/test_support.blood`: Unit and end-to-end tests against mock upstreams.
+- `tests/integration/`: The gateway image against real OxidePHP containers (`run.sh`).
 
 ## Reporting Security Issues
 

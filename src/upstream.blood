@@ -39,7 +39,6 @@ pub struct NodeStats {
 pub struct UpstreamStats {
     pub name: str,
     pub protocol: str,
-    pub h2c_connections: u64,
     pub nodes: Vec<NodeStats>,
 }
 
@@ -56,40 +55,6 @@ pub struct SeedTarget {
     pub port: u16,
     pub is_literal_ip: bool,
     pub unix_path: Option<str>,
-}
-
-pub struct H2SlotState {
-    pub fd: i32,
-    pub conn: Option<http.H2Conn>,
-    pub rx: std.bytes.Bytes,
-    pub rx_at: u64,
-    pub tx: std.bytes.Bytes,
-}
-
-priv fn new_h2_slot_state() -> H2SlotState {
-    H2SlotState {
-        fd: -1i32,
-        conn: Option.None,
-        rx: std.bytes.Bytes.new(),
-        rx_at: 0u64,
-        tx: std.bytes.Bytes.new(),
-    }
-}
-
-priv fn close_h2_slot_state(mut s: H2SlotState) needs { std.sys.Net } {
-    if s.fd >= 0i32 {
-        let f: std.os.Fd = std.os.from_raw(s.fd)
-        std.sys.Net.close_quiet(move f)
-        s.fd = -1i32
-    }
-    s.conn = Option.None
-    s.rx.clear()
-    s.rx_at = 0u64
-    s.tx.clear()
-}
-
-pub struct H1IdlePool {
-    pub fds: Vec<i32>,
 }
 
 pub struct UpstreamNode {
@@ -112,9 +77,15 @@ pub struct UpstreamNode {
     pub circuit_open_until_ms: std.sync.Atomic<u64>,
     pub total_requests: ShardedCounter,
     pub total_errors: std.sync.Atomic<u64>,
-    pub h1_pool: std.sync.Shared<std.sync.Mutex<H1IdlePool>>,
-    pub h2_slots: Vec<std.sync.Shared<std.sync.Mutex<H2SlotState>>>,
-    pub h2_rr: std.sync.Atomic<u64>,
+    /// Resolved IPv4 address (0 until known). Written only by the control plane, so dialing from an
+    /// event loop never waits for DNS.
+    pub addr: std.sync.Atomic<u32>,
+    /// Set by a failed dial: asks the control plane to resolve the host again right away.
+    pub addr_stale: std.sync.Atomic<bool>,
+    /// When the node was last taken out of rotation, for clusters without active health checks.
+    pub down_since_ms: std.sync.Atomic<u64>,
+    /// Identity across DNS refreshes and live reloads; keys the per-shard keep-alive pools.
+    pub key: u64,
 }
 
 pub fn new_upstream_node(
@@ -123,15 +94,8 @@ pub fn new_upstream_node(
     host: str,
     port: u16,
     unix_path: Option<str>,
-    h2c_conns: u64,
 ) -> UpstreamNode {
-    let slot_cnt: u64 = std.num.min<u64>(std.num.max<u64>(h2c_conns, 1u64), 16u64)
-    let h2_slots: Vec<std.sync.Shared<std.sync.Mutex<H2SlotState>>> = Vec.with_capacity<std.sync.Shared<std.sync.Mutex<H2SlotState>>>(slot_cnt)
-    let i: u64 = 0u64
-    while i < slot_cnt {
-        h2_slots.push(std.sync.Shared.new_mutex<H2SlotState>(new_h2_slot_state()))
-        i += 1u64
-    }
+    let addr: u32 = if host == "localhost" { http.LOOPBACK } else { parse_ipv4(host) ?? 0u32 }
     UpstreamNode {
         url: url.clone(),
         authority: authority.clone(),
@@ -152,21 +116,14 @@ pub fn new_upstream_node(
         circuit_open_until_ms: std.sync.Atomic.new<u64>(0u64),
         total_requests: new_sharded_counter(),
         total_errors: std.sync.Atomic.new<u64>(0u64),
-        h1_pool: std.sync.Shared.new_mutex<H1IdlePool>(H1IdlePool { fds: Vec.new() }),
-        h2_slots,
-        h2_rr: std.sync.Atomic.new<u64>(0u64),
+        addr: std.sync.Atomic.new<u32>(addr),
+        addr_stale: std.sync.Atomic.new<bool>(false),
+        down_since_ms: std.sync.Atomic.new<u64>(0u64),
+        key: std.hash.xxh64(url, 0u64),
     }
 }
 
-pub fn release_shared_node(move n: std.sync.Shared<UpstreamNode>) {
-    std.sync.Shared.release_with<UpstreamNode>(move n, |move node: UpstreamNode| {
-        let UpstreamNode { h1_pool, h2_slots, .. } = move node
-        std.sync.Shared.release_mutex<H1IdlePool>(move h1_pool)
-        Vec.drain_with<std.sync.Shared<std.sync.Mutex<H2SlotState>>>(move h2_slots, |move s: std.sync.Shared<std.sync.Mutex<H2SlotState>>| {
-            std.sync.Shared.release_mutex<H2SlotState>(move s)
-        })
-    })
-}
+pub fn release_shared_node(move n: std.sync.Shared<UpstreamNode>) { n.release() }
 
 pub fn release_node_vec(move v: Vec<std.sync.Shared<UpstreamNode>>) {
     Vec.drain_with<std.sync.Shared<UpstreamNode>>(move v, |move n: std.sync.Shared<UpstreamNode>| {
@@ -181,27 +138,6 @@ pub fn release_shared_cluster(move c: std.sync.Shared<UpstreamCluster>) {
             release_node_vec(move v)
         })
     })
-}
-
-pub fn node_close_pools(node: UpstreamNode) needs { std.sys.Net } {
-    std.sync.Shared.with_mutex<H1IdlePool, ()>(node.h1_pool, |mut p: H1IdlePool| {
-        let i: u64 = 0u64
-        while i < p.fds.len() {
-            if p.fds[i] >= 0i32 {
-                let f: std.os.Fd = std.os.from_raw(p.fds[i])
-                std.sys.Net.close_quiet(move f)
-            }
-            i += 1u64
-        }
-        p.fds.clear()
-    })
-    let si: u64 = 0u64
-    while si < node.h2_slots.len() {
-        std.sync.Shared.with_mutex<H2SlotState, ()>(node.h2_slots[si], |mut st: H2SlotState| {
-            close_h2_slot_state(mut st)
-        })
-        si += 1u64
-    }
 }
 
 @inline
@@ -283,6 +219,24 @@ pub fn node_mark_draining(node: UpstreamNode) {
     node.healthy.store(false, std.sync.Ordering.Release)
 }
 
+/// How long a node stays out of rotation after an in-band `draining` or `workers=0` when no active
+/// health check exists to bring it back.
+pub const PASSIVE_RECOVERY_MS: u64 = 5_000u64
+
+/// Without a health check nothing else would ever clear `draining`: a runtime that restarted on
+/// the same address would stay excluded until the gateway restarted too.
+priv fn node_passive_recover(node: UpstreamNode, now_ms: u64) {
+    if node_is_healthy(node) && !node_is_draining(node) { return }
+    let since: u64 = node.down_since_ms.load(std.sync.Ordering.Relaxed)
+    if since == 0u64 {
+        node.down_since_ms.store(std.num.max<u64>(now_ms, 1u64), std.sync.Ordering.Relaxed)
+    } else if now_ms >= since + PASSIVE_RECOVERY_MS {
+        node.down_since_ms.store(0u64, std.sync.Ordering.Relaxed)
+        node.draining.store(false, std.sync.Ordering.Release)
+        node.healthy.store(true, std.sync.Ordering.Release)
+    }
+}
+
 pub fn node_apply_health_probe(node: UpstreamNode, ok: bool, draining: bool, hc: HealthCheckConfig) {
     if draining {
         node.consecutive_successes.store(0u32, std.sync.Ordering.Relaxed)
@@ -320,9 +274,52 @@ pub fn node_apply_oxide_telemetry(node: UpstreamNode, st: OxideRuntimeStats) {
     }
 }
 
+priv fn eat_field(b: [u8], mut at: u64, name: str) -> Option<u64> {
+    let n: u64 = name.len()
+    if at + n > b.len() || !std.bytes.eq(b[at..(at + n)], name) { return Option.None }
+    let i: u64 = at + n
+    let from: u64 = i
+    let v: u64 = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        if i - from >= 15u64 { return Option.None }
+        v = v * 10u64 + (b[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    if i == from { return Option.None }
+    at = i
+    Option.Some(v)
+}
+
+/// Allocation-free path for the exact line OxidePHP writes on every response:
+/// `in_flight=N;workers=N;mem_mb=X.Y[;draining=1]`. Anything else returns `false`.
+pub fn node_apply_load_fast(node: UpstreamNode, b: [u8]) -> bool {
+    let at: u64 = 0u64
+    let .Some(in_flight) = eat_field(b, mut at, "in_flight=") else { return false }
+    let .Some(workers) = eat_field(b, mut at, ";workers=") else { return false }
+    let .Some(mb) = eat_field(b, mut at, ";mem_mb=") else { return false }
+    let .Some(tenth) = eat_field(b, mut at, ".") else { return false }
+    if tenth > 9u64 { return false }
+    let draining: bool = false
+    if at < b.len() {
+        let .Some(d) = eat_field(b, mut at, ";draining=") else { return false }
+        if at != b.len() { return false }
+        draining = d == 1u64
+    }
+    node.oxide_in_flight.store(in_flight, std.sync.Ordering.Relaxed)
+    node.oxide_active_workers.store(workers, std.sync.Ordering.Relaxed)
+    node.oxide_peak_memory_mb_x10.store(mb * 10u64 + tenth, std.sync.Ordering.Relaxed)
+    if !node.oxide_telemetry_seen.load(std.sync.Ordering.Relaxed) {
+        node.oxide_telemetry_seen.store(true, std.sync.Ordering.Release)
+    }
+    if workers == 0u64 { node.healthy.store(false, std.sync.Ordering.Release) }
+    if draining { node_mark_draining(node) }
+    true
+}
+
 /// Parses OxidePHP's piggybacked `X-Oxide-Load` header:
 /// `in_flight=12;workers=16;queued=2;mem_mb=184.5;draining=0` or compact `12/16`.
 pub fn node_apply_inband_load_header(node: UpstreamNode, raw: str) {
+    if node_apply_load_fast(node, raw) { return }
     let t: str = trim_ascii(raw)
     if t.len() == 0u64 { return }
 
@@ -412,25 +409,21 @@ pub fn node_stats(node: UpstreamNode, now_ms: u64) -> NodeStats {
 }
 
 pub enum PickOutcome {
-    Selected { idx: u64, node: std.sync.Shared<UpstreamNode> },
+    Selected { node: std.sync.Shared<UpstreamNode> },
     Overloaded,
     Unavailable,
 }
 
 pub struct UpstreamCluster {
     pub name: str,
-    pub protocol: UpstreamProtocol,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
+    pub pool_idle_timeout_ms: u64,
     pub pool_max_idle_per_host: u64,
-    pub h2c_connections: u64,
-    pub h2c_stream_window_kb: u32,
-    pub h2c_conn_window_kb: u32,
     pub dns_refresh_secs: u64,
     pub overload_in_flight_per_worker: Option<f64>,
     pub retries: u64,
     pub hedge_after_ms: Option<u64>,
-    pub prewarm_h2c: bool,
     pub circuit_breaker: CircuitBreakerConfig,
     pub health_check: Option<HealthCheckConfig>,
     pub seed_targets: Vec<SeedTarget>,
@@ -441,12 +434,6 @@ pub struct UpstreamCluster {
 pub fn build_upstream_cluster(cfg: UpstreamConfig) -> UpstreamCluster fails { ConfigError } {
     let nodes: Vec<std.sync.Shared<UpstreamNode>> = Vec.new_linear<std.sync.Shared<UpstreamNode>>()
     let seeds: Vec<SeedTarget> = Vec.with_capacity<SeedTarget>(cfg.servers.len())
-    let h2c_cnt: u64 = if cfg.protocol == UpstreamProtocol.H2c {
-        std.num.min<u64>(std.num.max<u64>(cfg.h2c_connections, 1u64), 16u64)
-    } else {
-        1u64
-    }
-
     let i: u64 = 0u64
     while i < cfg.servers.len() {
         let raw_url: str = cfg.servers[i].clone()
@@ -458,7 +445,7 @@ pub fn build_upstream_cluster(cfg: UpstreamConfig) -> UpstreamCluster fails { Co
                 is_literal_ip: true,
                 unix_path: Option.Some(uds_path.clone()),
             })
-            let n: UpstreamNode = new_upstream_node(raw_url, "localhost", "localhost", 0u16, Option.Some(uds_path), h2c_cnt)
+            let n: UpstreamNode = new_upstream_node(raw_url, "localhost", "localhost", 0u16, Option.Some(uds_path))
             nodes.push_linear(std.sync.Shared.new(move n))
         } else {
             let (host, port, _) = try {
@@ -477,7 +464,7 @@ pub fn build_upstream_cluster(cfg: UpstreamConfig) -> UpstreamCluster fails { Co
                 is_literal_ip: is_lit,
                 unix_path: Option.None,
             })
-            let n: UpstreamNode = new_upstream_node(raw_url, auth, host, port, Option.None, h2c_cnt)
+            let n: UpstreamNode = new_upstream_node(raw_url, auth, host, port, Option.None)
             nodes.push_linear(std.sync.Shared.new(move n))
         }
     }
@@ -489,18 +476,16 @@ pub fn build_upstream_cluster(cfg: UpstreamConfig) -> UpstreamCluster fails { Co
 
     UpstreamCluster {
         name: cfg.name.clone(),
-        protocol: cfg.protocol,
         connect_timeout_ms: std.num.max<u64>(cfg.connect_timeout_ms, 10u64),
         request_timeout_ms: std.num.max<u64>(cfg.request_timeout_ms, 10u64),
-        pool_max_idle_per_host: std.num.min<u64>(std.num.max<u64>(cfg.pool_max_idle_per_host, 1u64), 64u64),
-        h2c_connections: h2c_cnt,
-        h2c_stream_window_kb: cfg.h2c_stream_window_kb,
-        h2c_conn_window_kb: cfg.h2c_conn_window_kb,
+        // OxidePHP closes keep-alive connections after 60 s idle: always give up first, so a
+        // request is never written to a connection the runtime is about to close.
+        pool_idle_timeout_ms: std.num.min<u64>(cfg.pool_idle_timeout_secs, 55u64) * 1000u64,
+        pool_max_idle_per_host: cfg.pool_max_idle_per_host,
         dns_refresh_secs: cfg.dns_refresh_secs,
         overload_in_flight_per_worker: cfg.overload_in_flight_per_worker,
         retries: cfg.retries,
         hedge_after_ms: hedge,
-        prewarm_h2c: cfg.prewarm_h2c,
         circuit_breaker: cfg.circuit_breaker.clone(),
         health_check: cfg.health_check.clone(),
         seed_targets: seeds,
@@ -531,84 +516,51 @@ pub fn cluster_snapshot_nodes(cluster: UpstreamCluster) -> Vec<std.sync.Shared<U
     )
 }
 
-pub fn cluster_pick_node_with_backpressure(
-    cluster: UpstreamCluster,
-    exclude_idx: Option<u64>,
-    now_ms: u64,
-) -> PickOutcome {
-    let snap: Vec<std.sync.Shared<UpstreamNode>> = cluster_snapshot_nodes(cluster)
-    defer release_node_vec(move snap)
-    let n: u64 = snap.len()
-    if n == 0u64 { return PickOutcome.Unavailable }
-
-    if n == 1u64 {
-        if exclude_idx == Option.Some(0u64) { return PickOutcome.Unavailable }
-        let res: u8 = std.sync.Shared.with<UpstreamNode, u8>(snap[0u64], |node: UpstreamNode| -> u8 {
-            if node_is_draining(node) || node_is_circuit_open(node, now_ms) { return 2u8 }
-            if cluster.overload_in_flight_per_worker is .Some(lim) {
-                if node_is_overloaded(node, lim) { return 1u8 }
-            }
-            0u8
-        })
-        if res == 0u8 {
-            return PickOutcome.Selected { idx: 0u64, node: snap[0u64].share() }
-        } else if res == 1u8 {
-            return PickOutcome.Overloaded
-        } else {
-            return PickOutcome.Unavailable
-        }
-    }
-
-    let start: u64 = cluster.rr_cursor.value.fetch_add(1u64, std.sync.Ordering.Relaxed) % n
-    let best_idx: Option<u64> = Option.None
-    let best_score: u64 = 0u64
-    let saw_overloaded: bool = false
-
-    let offset: u64 = 0u64
-    while offset < n {
-        let idx: u64 = (start + offset) % n
-        offset += 1u64
-        if exclude_idx == Option.Some(idx) { continue }
-        let (elig, ovl, sc) = std.sync.Shared.with<UpstreamNode, (bool, bool, u64)>(
-            snap[idx],
-            |node: UpstreamNode| -> (bool, bool, u64) {
-                if !node_is_eligible(node, now_ms) { return (false, false, 0u64) }
-                if cluster.overload_in_flight_per_worker is .Some(lim) {
-                    if node_is_overloaded(node, lim) { return (false, true, 0u64) }
+/// Chooses the node with the least worker pressure (OxidePHP telemetry) times latency, skipping
+/// `excluded` keys. Falls back to a merely unhealthy node before giving up: a failed probe is a
+/// hint, an unanswered client is a certainty.
+pub fn cluster_pick_node(cluster: UpstreamCluster, excluded: Vec<u64>, now_ms: u64) -> PickOutcome {
+    let start: u64 = cluster.rr_cursor.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    std.sync.Shared.with_mutex<Vec<std.sync.Shared<UpstreamNode>>, PickOutcome>(
+        cluster.nodes,
+        |mut list: Vec<std.sync.Shared<UpstreamNode>>| -> PickOutcome {
+            let n: u64 = list.len()
+            let best: Option<u64> = Option.None
+            let best_score: u64 = 0u64
+            let fallback: Option<u64> = Option.None
+            let overloaded: bool = false
+            let off: u64 = 0u64
+            while off < n {
+                let idx: u64 = (start + off) % n
+                off += 1u64
+                // 0 = usable, 1 = overloaded, 2 = unusable, 3 = failed its probe
+                let (class, score) = std.sync.Shared.with<UpstreamNode, (u8, u64)>(list[idx], |node: UpstreamNode| -> (u8, u64) {
+                    if excluded.contains(node.key) { return (2u8, 0u64) }
+                    if cluster.health_check is .None { node_passive_recover(node, now_ms) }
+                    if node_is_draining(node) || node_is_circuit_open(node, now_ms) { return (2u8, 0u64) }
+                    if !node_is_healthy(node) { return (3u8, 0u64) }
+                    if cluster.overload_in_flight_per_worker is .Some(lim) {
+                        if node_is_overloaded(node, lim) { return (1u8, 0u64) }
+                    }
+                    (0u8, node_score(node))
+                })
+                if class == 0u8 {
+                    if best is .None || score < best_score {
+                        best = Option.Some(idx)
+                        best_score = score
+                    }
+                } else if class == 1u8 {
+                    overloaded = true
+                } else if class == 3u8 && fallback is .None {
+                    fallback = Option.Some(idx)
                 }
-                (true, false, node_score(node))
-            },
-        )
-        if ovl { saw_overloaded = true; continue }
-        if !elig { continue }
-        if best_idx is .None || sc < best_score {
-            best_idx = Option.Some(idx)
-            best_score = sc
-        }
-    }
-
-    if best_idx is .Some(bi) {
-        return PickOutcome.Selected { idx: bi, node: snap[bi].share() }
-    }
-    if saw_overloaded {
-        return PickOutcome.Overloaded
-    }
-
-    // Fallback: allow a non-draining, non-circuit-open node if all failed transient probes
-    let off2: u64 = 0u64
-    while off2 < n {
-        let idx: u64 = (start + off2) % n
-        off2 += 1u64
-        if exclude_idx == Option.Some(idx) { continue }
-        let ok_fb: bool = std.sync.Shared.with<UpstreamNode, bool>(snap[idx], |node: UpstreamNode| -> bool {
-            !node_is_draining(node) && !node_is_circuit_open(node, now_ms)
-        })
-        if ok_fb {
-            return PickOutcome.Selected { idx, node: snap[idx].share() }
-        }
-    }
-
-    PickOutcome.Unavailable
+            }
+            if best is .Some(bi) { return PickOutcome.Selected { node: list[bi].share() } }
+            if overloaded { return PickOutcome.Overloaded }
+            if fallback is .Some(fi) { return PickOutcome.Selected { node: list[fi].share() } }
+            PickOutcome.Unavailable
+        },
+    )
 }
 
 pub fn cluster_stats(cluster: UpstreamCluster, now_ms: u64) -> UpstreamStats {
@@ -626,14 +578,13 @@ pub fn cluster_stats(cluster: UpstreamCluster, now_ms: u64) -> UpstreamStats {
     }
     UpstreamStats {
         name: cluster.name.clone(),
-        protocol: if cluster.protocol == UpstreamProtocol.H2c { "h2c" } else { "http1" },
-        h2c_connections: if cluster.protocol == UpstreamProtocol.H2c { cluster.h2c_connections } else { 0u64 },
+        protocol: "http1",
         nodes: nstats,
     }
 }
 
 // =========================================================================
-// Low-level Socket Helpers (TCP + Unix Domain Socket + Deadline I/O)
+// Blocking one-shot client for the control plane (probes, telemetry). Never used by a shard.
 // =========================================================================
 
 priv fn is_retryable_io(err: std.sys.IoError) -> bool {
@@ -894,7 +845,7 @@ priv fn h1_exchange_on_fd(
     if !has_cl && (req.body.len() > 0u64 || eq_ci(req.method.clone(), "POST") || eq_ci(req.method.clone(), "PUT") || eq_ci(req.method.clone(), "PATCH")) {
         tx.push_str("content-length: ${req.body.len()}\r\n")
     }
-    tx.push_str("connection: keep-alive\r\n\r\n")
+    tx.push_str("connection: close\r\n\r\n")
     if req.body.len() > 0u64 {
         tx.push_bytes(req.body.view_of())
     }
@@ -974,376 +925,24 @@ priv fn h1_exchange_on_fd(
     (UpstreamResponse { status, headers, body: body_out }, reusable)
 }
 
-pub fn send_h1_request(
+/// One request on a fresh connection, closed afterwards.
+pub fn blocking_request(
     node: UpstreamNode,
+    port_override: Option<u16>,
     connect_timeout_ms: u64,
-    pool_max_idle: u64,
     req: UpstreamRequest,
     timeout_ms: u64,
 ) -> UpstreamResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
     let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-
-    // 1. Try reusing a warm keep-alive fd from the node's pool
-    let popped: Option<i32> = std.sync.Shared.with_mutex<H1IdlePool, Option<i32>>(
-        node.h1_pool,
-        |mut p: H1IdlePool| -> Option<i32> {
-            if p.fds.len() > 0u64 {
-                let idx: u64 = p.fds.len() - 1u64
-                let fd: i32 = p.fds[idx]
-                p.fds.truncate(idx)
-                Option.Some(fd)
-            } else {
-                Option.None
-            }
-        },
-    )
-    if popped is .Some(reused_fd) {
-        let try_res: Option<(UpstreamResponse, bool)> = try {
-            Option.Some(h1_exchange_on_fd(reused_fd, node.authority.clone(), req.clone(), deadline_ns)?)
-        } catch {
-            _ => Option.None,
-        }
-        match try_res {
-            .Some((resp, reusable)) => {
-                if reusable {
-                    let stored: bool = std.sync.Shared.with_mutex<H1IdlePool, bool>(
-                        node.h1_pool,
-                        |mut p: H1IdlePool| -> bool {
-                            if p.fds.len() < pool_max_idle {
-                                p.fds.push(reused_fd)
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                    )
-                    if !stored {
-                        let f: std.os.Fd = std.os.from_raw(reused_fd)
-                        std.sys.Net.close_quiet(move f)
-                    }
-                } else {
-                    let f: std.os.Fd = std.os.from_raw(reused_fd)
-                    std.sys.Net.close_quiet(move f)
-                }
-                return resp
-            },
-            .None => {
-                let f: std.os.Fd = std.os.from_raw(reused_fd)
-                std.sys.Net.close_quiet(move f)
-            },
-        }
-    }
-
-    // 2. Dial a fresh TCP or UDS socket
-    let fd: std.os.Fd = dial_node_fd(node.host.clone(), node.port, node.unix_path.clone(), connect_timeout_ms)?
-    let raw_fd: i32 = std.os.into_raw(move fd)
-    let res: Result<(UpstreamResponse, bool), UpstreamSendError> = try {
-        Result.Ok(h1_exchange_on_fd(raw_fd, node.authority.clone(), req, deadline_ns)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match res {
-        Result.Ok((resp, reusable)) => {
-            if reusable {
-                let stored: bool = std.sync.Shared.with_mutex<H1IdlePool, bool>(
-                    node.h1_pool,
-                    |mut p: H1IdlePool| -> bool {
-                        if p.fds.len() < pool_max_idle {
-                            p.fds.push(raw_fd)
-                            true
-                        } else {
-                            false
-                        }
-                    },
-                )
-                if !stored {
-                    let f: std.os.Fd = std.os.from_raw(raw_fd)
-                    std.sys.Net.close_quiet(move f)
-                }
-            } else {
-                let f: std.os.Fd = std.os.from_raw(raw_fd)
-                std.sys.Net.close_quiet(move f)
-            }
-            resp
-        },
-        Result.Err(err) => {
-            let f: std.os.Fd = std.os.from_raw(raw_fd)
-            std.sys.Net.close_quiet(move f)
-            fail err
-        },
-    }
-}
-
-// =========================================================================
-// Striped Persistent HTTP/2 Cleartext (`h2c`) Client (TCP + UDS)
-// =========================================================================
-
-priv fn build_h2_client_config(stream_win_kb: u32, conn_win_kb: u32) -> http.H2Config {
-    let sw: u32 = std.num.max<u32>(stream_win_kb, 64u32) * 1024u32
-    let cw0: u32 = std.num.max<u32>(conn_win_kb, 128u32) * 1024u32
-    let cw: u32 = if cw0 < sw { sw } else { cw0 }
-    http.H2Config {
-        max_streams: 256u32,
-        max_body: 16u64 * 1024u64 * 1024u64,
-        max_send_body: 16u64 * 1024u64 * 1024u64,
-        max_buffered: 32u64 * 1024u64 * 1024u64,
-        max_send_buffered: 32u64 * 1024u64 * 1024u64,
-        initial_stream_window: sw,
-        connection_window: cw,
-    }
-}
-
-priv fn build_h2_request_message(authority: str, req: UpstreamRequest) -> http.H2Message {
-    let fields: Vec<http.H2Field> = Vec.with_capacity<http.H2Field>(req.headers.len() + 4u64)
-    fields.push(http.H2Field { name: std.bytes.of_str(":method"), value: std.bytes.of_str(to_ascii_upper(req.method.clone())), never_index: false })
-    fields.push(http.H2Field { name: std.bytes.of_str(":scheme"), value: std.bytes.of_str("http"), never_index: false })
-    let auth_val: str = headers_get(req.headers.clone(), HDR_HOST) ?? authority
-    fields.push(http.H2Field { name: std.bytes.of_str(":authority"), value: std.bytes.of_str(auth_val), never_index: false })
-    fields.push(http.H2Field { name: std.bytes.of_str(":path"), value: std.bytes.of_str(req.path_and_query), never_index: false })
-
-    let i: u64 = 0u64
-    while i < req.headers.len() {
-        let nm: str = to_ascii_lower(req.headers[i].name.clone())
-        let vl: str = req.headers[i].value.clone()
-        i += 1u64
-        if nm == HDR_HOST || nm == HDR_CONNECTION || nm == HDR_KEEP_ALIVE || nm == HDR_TRANSFER_ENCODING || nm == HDR_UPGRADE || nm == HDR_PROXY_AUTHORIZATION || nm == HDR_TE {
-            continue
-        }
-        fields.push(http.H2Field {
-            name: std.bytes.of_str(nm.clone()),
-            value: std.bytes.of_str(vl),
-            never_index: nm == HDR_AUTHORIZATION || nm == HDR_COOKIE,
-        })
-    }
-    http.H2Message { headers: fields, body: req.body.clone(), trailers: Vec.new() }
-}
-
-priv fn h2_message_to_upstream_response(msg: http.H2Message) -> UpstreamResponse fails { UpstreamSendError } {
-    let status: u16 = 200u16
-    let saw_status: bool = false
-    let headers: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(msg.headers.len())
-    let i: u64 = 0u64
-    while i < msg.headers.len() {
-        let nm: str = std.text.from_utf8_lossy(msg.headers[i].name.view_of())
-        let vl: str = std.text.from_utf8_lossy(msg.headers[i].value.view_of())
-        i += 1u64
-        if nm == ":status" {
-            if parse_u64_simple(vl) is .Some(st) {
-                status = st.to_u16()
-                saw_status = true
-            }
-        } else if !nm.starts_with(":") {
-            headers.push(HeaderPair { name: to_ascii_lower(nm), value: vl })
-        }
-    }
-    if !saw_status {
-        fail UpstreamSendError.Protocol { message: "HTTP/2 response missing :status pseudo-header" }
-    }
-    UpstreamResponse { status, headers, body: msg.body.clone() }
-}
-
-priv fn h2_slot_exchange(
-    mut st: H2SlotState,
-    node_host: str,
-    node_port: u16,
-    node_unix: Option<str>,
-    authority: str,
-    connect_timeout_ms: u64,
-    stream_win_kb: u32,
-    conn_win_kb: u32,
-    req: UpstreamRequest,
-    deadline_ns: u64,
-) -> UpstreamResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
-    // Reconnect if no active H2 connection or draining
-    let need_connect: bool = st.fd < 0i32 || match st.conn {
-        .Some(c) => c.draining(),
-        .None => true,
-    }
-    if need_connect {
-        close_h2_slot_state(mut st)
-        let fd: std.os.Fd = dial_node_fd(node_host, node_port, node_unix, connect_timeout_ms)?
-        st.fd = std.os.into_raw(move fd)
-        let h2cfg: http.H2Config = build_h2_client_config(stream_win_kb, conn_win_kb)
-        st.tx.clear()
-        st.rx.clear()
-        st.rx_at = 0u64
-        let c: http.H2Conn = http.H2Conn.open(http.H2Role.Client, h2cfg, mut st.tx)
-        st.conn = Option.Some(move c)
-    }
-
-    let c_opt: Option<http.H2Conn> = move st.conn
-    st.conn = Option.None
-    let .Some(c) = move c_opt else {
-        fail UpstreamSendError.Protocol { message: "HTTP/2 connection unavailable" }
-    }
-
-    let msg: http.H2Message = build_h2_request_message(authority, req)
-    let sid: u32 = 0u32
-    let req_ok: bool = try {
-        sid = c.request(move msg, mut st.tx)?
-        true
-    } catch {
-        _ => false,
-    }
-    if !req_ok {
-        close_h2_slot_state(mut st)
-        fail UpstreamSendError.Protocol { message: "HTTP/2 failed to encode request stream" }
-    }
-
-    if st.tx.len() > 0u64 {
-        let send_ok: bool = try {
-            send_all_deadline(st.fd, st.tx, deadline_ns)?
-            true
-        } catch {
-            err => {
-                close_h2_slot_state(mut st)
-                fail err
-            },
-        }
-        if send_ok { st.tx.clear() }
-    }
-
-    loop {
-        let ev_res: Result<Option<http.H2Event>, UpstreamSendError> = try {
-            Result.Ok(c.receive(st.rx.view_of(), mut st.rx_at, mut st.tx)?)
-        } catch {
-            _ => Result.Err(UpstreamSendError.Protocol { message: "HTTP/2 frame decode error" }),
-        }
-        if st.tx.len() > 0u64 {
-            let _ = try { send_all_deadline(st.fd, st.tx, deadline_ns)?; () } catch { _ => () }
-            st.tx.clear()
-        }
-        match ev_res {
-            Result.Err(e) => {
-                close_h2_slot_state(mut st)
-                fail e
-            },
-            Result.Ok(.Some(http.H2Event.Message { stream, message })) => {
-                if st.rx_at > 0u64 && st.rx_at == st.rx.len() {
-                    st.rx.clear()
-                    st.rx_at = 0u64
-                }
-                if stream == sid {
-                    st.conn = Option.Some(move c)
-                    return h2_message_to_upstream_response(message)?
-                }
-            },
-            Result.Ok(.Some(http.H2Event.Reset { stream, code })) => {
-                if stream == sid {
-                    st.conn = Option.Some(move c)
-                    fail UpstreamSendError.Protocol { message: "HTTP/2 stream reset (code=$code)" }
-                }
-            },
-            Result.Ok(.Some(http.H2Event.GoAway { .. })) => {
-                close_h2_slot_state(mut st)
-                fail UpstreamSendError.Connect { message: "HTTP/2 peer sent GOAWAY" }
-            },
-            Result.Ok(.Some(http.H2Event.Informational { .. })) => continue,
-            Result.Ok(.None) => (),
-        }
-
-        if st.rx_at > 0u64 && st.rx_at == st.rx.len() {
-            st.rx.clear()
-            st.rx_at = 0u64
-        } else if st.rx_at > 65536u64 {
-            let rem_vec: Vec<u8> = st.rx.view_of()[st.rx_at..st.rx.len()].to_vec()
-            st.rx.clear()
-            st.rx.push_bytes(rem_vec.view_of())
-            st.rx_at = 0u64
-        }
-
-        let n: u64 = try {
-            recv_some_deadline(st.fd, mut st.rx, 16384u64, deadline_ns)?
-        } catch {
-            err => {
-                close_h2_slot_state(mut st)
-                fail err
-            },
-        }
-        if n == 0u64 {
-            close_h2_slot_state(mut st)
-            fail UpstreamSendError.Connect { message: "HTTP/2 upstream closed connection (EOF)" }
-        }
-    }
-}
-
-pub fn send_h2c_request(
-    node: UpstreamNode,
-    connect_timeout_ms: u64,
-    stream_win_kb: u32,
-    conn_win_kb: u32,
-    req: UpstreamRequest,
-    timeout_ms: u64,
-) -> UpstreamResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
-    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let slot_count: u64 = node.h2_slots.len()
-    let idx: u64 = if slot_count <= 1u64 {
-        0u64
-    } else {
-        node.h2_rr.fetch_add(1u64, std.sync.Ordering.Relaxed) % slot_count
-    }
-
-    // Attempt 1 (possibly on warm pooled H2 socket); if stale EOF/GOAWAY, reconnect once transparently
-    let attempt: u64 = 0u64
-    while attempt < 2u64 {
-        let res: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with_mutex<H2SlotState, Result<UpstreamResponse, UpstreamSendError>>(
-            node.h2_slots[idx],
-            |mut st: H2SlotState| -> Result<UpstreamResponse, UpstreamSendError> {
-                try {
-                    Result.Ok(h2_slot_exchange(
-                        mut st,
-                        node.host.clone(),
-                        node.port,
-                        node.unix_path.clone(),
-                        node.authority.clone(),
-                        connect_timeout_ms,
-                        stream_win_kb,
-                        conn_win_kb,
-                        req.clone(),
-                        deadline_ns,
-                    )?)
-                } catch {
-                    err => Result.Err(err),
-                }
-            },
-        )
-        match res {
-            Result.Ok(resp) => return resp,
-            Result.Err(err) => {
-                if attempt == 0u64 && (err is UpstreamSendError.Connect { .. }) && std.sys.Clock.now() < deadline_ns {
-                    attempt += 1u64
-                    continue
-                }
-                fail err
-            },
-        }
-    }
-    fail UpstreamSendError.Connect { message: "HTTP/2 request failed after reconnect" }
-}
-
-pub fn cluster_send_request(
-    cluster: UpstreamCluster,
-    node: UpstreamNode,
-    req: UpstreamRequest,
-    timeout_ms: u64,
-) -> UpstreamResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { UpstreamSendError } {
-    match cluster.protocol {
-        UpstreamProtocol.H2c => send_h2c_request(
-            node,
-            cluster.connect_timeout_ms,
-            cluster.h2c_stream_window_kb,
-            cluster.h2c_conn_window_kb,
-            req,
-            timeout_ms,
-        )?,
-        UpstreamProtocol.Http1 => send_h1_request(
-            node,
-            cluster.connect_timeout_ms,
-            cluster.pool_max_idle_per_host,
-            req,
-            timeout_ms,
-        )?,
-    }
+    let port: u16 = port_override ?? node.port
+    let uds: Option<str> = if port_override is .Some(_) { Option.None } else { node.unix_path.clone() }
+    let known: u32 = node.addr.load(std.sync.Ordering.Relaxed)
+    let host: str = if known != 0u32 { format_ipv4_u32(known) } else { node.host.clone() }
+    let fd: std.os.Fd = dial_node_fd(host, port, uds, std.num.min<u64>(connect_timeout_ms, timeout_ms))?
+    let raw: i32 = std.os.into_raw(move fd)
+    defer std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    let (resp, _) = h1_exchange_on_fd(raw, "${node.host}:$port", req, deadline_ns)?
+    resp
 }
 
 /// Active health check probe: detects `2xx` healthy and OxidePHP `503 {"status":"draining"}` / `X-Oxide-Draining`.
@@ -1361,7 +960,7 @@ pub fn probe_upstream_node(
         body: Vec.new(),
     }
     let resp_opt: Option<UpstreamResponse> = try {
-        Option.Some(cluster_send_request(cluster, node, req, timeout_ms)?)
+        Option.Some(blocking_request(node, Option.None, cluster.connect_timeout_ms, req, timeout_ms)?)
     } catch {
         _ => Option.None,
     }
@@ -1396,35 +995,10 @@ pub fn scrape_oxide_node_stats(
         headers: hdrs,
         body: Vec.new(),
     }
-    let resp_opt: Option<UpstreamResponse> = match admin_port {
-        .Some(ap) => {
-            let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-            let fd_opt: Option<std.os.Fd> = try {
-                Option.Some(dial_node_fd(node.host.clone(), ap, Option.None, cluster.connect_timeout_ms)?)
-            } catch {
-                _ => Option.None,
-            }
-            match move fd_opt {
-                .Some(fd) => {
-                    let raw: i32 = std.os.into_raw(move fd)
-                    let r: Option<UpstreamResponse> = try {
-                        let (ur, _) = h1_exchange_on_fd(raw, "${node.host}:$ap", req, deadline_ns)?
-                        Option.Some(ur)
-                    } catch {
-                        _ => Option.None,
-                    }
-                    let f: std.os.Fd = std.os.from_raw(raw)
-                    std.sys.Net.close_quiet(move f)
-                    r
-                },
-                .None => Option.None,
-            }
-        },
-        .None => try {
-            Option.Some(cluster_send_request(cluster, node, req, timeout_ms)?)
-        } catch {
-            _ => Option.None,
-        },
+    let resp_opt: Option<UpstreamResponse> = try {
+        Option.Some(blocking_request(node, admin_port, cluster.connect_timeout_ms, req, timeout_ms)?)
+    } catch {
+        _ => Option.None,
     }
 
     let .Some(resp) = resp_opt else { return Option.None }
@@ -1473,7 +1047,7 @@ pub fn cluster_refresh_dns(cluster: UpstreamCluster) needs { std.sys.Dns } {
                 match find_existing_node_by_url(existing, url.clone()) {
                     .Some(en) => resolved.push_linear(move en),
                     .None => {
-                        let n: UpstreamNode = new_upstream_node(url, "localhost", "localhost", 0u16, Option.Some(upath), cluster.h2c_connections)
+                        let n: UpstreamNode = new_upstream_node(url, "localhost", "localhost", 0u16, Option.Some(upath))
                         resolved.push_linear(std.sync.Shared.new(move n))
                     },
                 }
@@ -1488,7 +1062,7 @@ pub fn cluster_refresh_dns(cluster: UpstreamCluster) needs { std.sys.Dns } {
                 match find_existing_node_by_url(existing, url.clone()) {
                     .Some(en) => resolved.push_linear(move en),
                     .None => {
-                        let n: UpstreamNode = new_upstream_node(url, auth, target.host, target.port, Option.None, cluster.h2c_connections)
+                        let n: UpstreamNode = new_upstream_node(url, auth, target.host, target.port, Option.None)
                         resolved.push_linear(std.sync.Shared.new(move n))
                     },
                 }
@@ -1517,7 +1091,7 @@ pub fn cluster_refresh_dns(cluster: UpstreamCluster) needs { std.sys.Dns } {
                 match find_existing_node_by_url(existing, url.clone()) {
                     .Some(en) => resolved.push_linear(move en),
                     .None => {
-                        let n: UpstreamNode = new_upstream_node(url, auth, ip, target.port, Option.None, cluster.h2c_connections)
+                        let n: UpstreamNode = new_upstream_node(url, auth, ip, target.port, Option.None)
                         resolved.push_linear(std.sync.Shared.new(move n))
                     },
                 }
@@ -1537,6 +1111,29 @@ pub fn cluster_refresh_dns(cluster: UpstreamCluster) needs { std.sys.Dns } {
         release_node_vec(move old_nodes)
     } else {
         release_node_vec(move resolved)
+    }
+}
+
+/// Resolves the address of every hostname node in place (clusters without multi-record discovery).
+/// With `only_stale`, just the nodes whose last dial failed.
+pub fn cluster_resolve_nodes(cluster: UpstreamCluster, only_stale: bool) needs { std.sys.Dns } {
+    let nodes: Vec<std.sync.Shared<UpstreamNode>> = cluster_snapshot_nodes(cluster)
+    defer release_node_vec(move nodes)
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        std.sync.Shared.with<UpstreamNode, ()>(nodes[i], |node: UpstreamNode| {
+            if node.unix_path is .Some(_) || node.host == "localhost" || parse_ipv4(node.host) is .Some(_) { return }
+            if only_stale && !node.addr_stale.load(std.sync.Ordering.Acquire) { return }
+            node.addr_stale.store(false, std.sync.Ordering.Release)
+            let addrs: Vec<str> = std.sys.Dns.resolve(node.host.clone()) ?? Vec.new()
+            for a in addrs {
+                if parse_ipv4(a) is .Some(v4) {
+                    node.addr.store(v4, std.sync.Ordering.Release)
+                    return
+                }
+            }
+        })
+        i += 1u64
     }
 }
 

@@ -1,0 +1,66 @@
+[server]
+listen = "0.0.0.0:8080"
+admin_listen = "0.0.0.0:9090"
+drain_grace_secs = 1
+
+[upstreams.app]
+servers = ["http://it-php1:8080", "http://it-php2:8080"]
+[upstreams.app.health_check]
+path = "/healthz"
+interval_secs = 1
+
+[upstreams.one]
+servers = ["http://it-php1:8080"]
+request_timeout_ms = 1000
+
+[upstreams.sock]
+servers = ["unix:///run/ox/app.sock"]
+
+[auth.verify]
+upstream = "one"
+path = "/verify"
+forward_headers = ["Authorization"]
+cache_key_headers = ["Authorization"]
+cache_ttl_secs = 30
+[auth.verify.copy_response_headers]
+x-user-id = "X-User-Id"
+
+[[routes]]
+prefix = "/limited"
+upstream = "app"
+[routes.rate_limit]
+requests_per_sec = 0.1
+burst = 3
+key = "ip"
+
+[[routes]]
+prefix = "/cached"
+upstream = "one"
+[routes.cache]
+ttl_secs = 30
+compress = true
+
+[[routes]]
+prefix = "/shared"
+upstream = "app"
+[routes.cache]
+ttl_secs = 2
+
+[[routes]]
+prefix = "/private"
+upstream = "app"
+auth = "verify"
+
+[[routes]]
+prefix = "/one"
+upstream = "one"
+strip_prefix = "/one"
+
+[[routes]]
+prefix = "/uds"
+upstream = "sock"
+strip_prefix = "/uds"
+
+[[routes]]
+prefix = "/"
+upstream = "app"
