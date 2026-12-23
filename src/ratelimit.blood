@@ -1,0 +1,101 @@
+namespace oxide_gateway
+
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    pub remaining: u32,
+    pub retry_after_secs: u64,
+}
+
+/// Lock-free sharded GCRA rate limiter backed by Blood's `ratelimit.ShardedKeyedLimiter<str>`.
+pub struct RouteRateLimiter {
+    pub key_header: Option<str>,
+    pub limiter: ratelimit.ShardedKeyedLimiter<str>,
+}
+
+pub fn new_route_rate_limiter(cfg: RateLimitConfig) -> RouteRateLimiter fails { ConfigError } {
+    let key_header: Option<str> = match strip_prefix_str(cfg.key.clone(), "header:") {
+        .Some(h) => Option.Some(to_ascii_lower(trim_ascii(h))),
+        .None => Option.None,
+    }
+    let interval_f: f64 = 1_000_000_000.0 / cfg.requests_per_sec
+    let interval_ns: u64 = if interval_f < 1.0 { 1u64 } else { interval_f.to_u64() }
+    let rate: ratelimit.Rate = try {
+        ratelimit.Rate.every(interval_ns)?
+    } catch {
+        _ => fail ConfigError { message: "Invalid rate_limit requests_per_sec" },
+    }
+    let burst: u64 = std.num.max<u64>(cfg.burst.to_u64(), 1u64)
+    let max_keys: u64 = std.num.max<u64>(cfg.max_keys, 1000u64)
+    let kcfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig {
+        rate,
+        burst,
+        max_keys,
+        shards: 16u64,
+    }
+    let limiter: ratelimit.ShardedKeyedLimiter<str> = try {
+        ratelimit.ShardedKeyedLimiter.new<str>(kcfg)?
+    } catch {
+        _ => fail ConfigError { message: "Failed to initialize ShardedKeyedLimiter" },
+    }
+    RouteRateLimiter { key_header, limiter }
+}
+
+pub fn release_route_rate_limiter(move rl: RouteRateLimiter) {
+    let RouteRateLimiter { key_header: _, limiter } = move rl
+    limiter.release()
+}
+
+pub fn rate_limiter_check(
+    rl: RouteRateLimiter,
+    remote_ip: str,
+    req_headers: Vec<HeaderPair>,
+    auth_inject: Vec<HeaderPair>,
+    route_add: Vec<HeaderPair>,
+    now_ns: u64,
+) -> RateLimitDecision {
+    let key_str: str = match rl.key_header.clone() {
+        .None => remote_ip.clone(),
+        .Some(hname) => {
+            let v: Option<str> = match headers_get_last(route_add, hname.clone()) {
+                .Some(x) => if x.len() > 0u64 { Option.Some(x) } else { Option.None },
+                .None => Option.None,
+            }
+            let v2: Option<str> = match v {
+                .Some(x) => Option.Some(x),
+                .None => match headers_get_last(auth_inject, hname.clone()) {
+                    .Some(x) => if x.len() > 0u64 { Option.Some(x) } else { Option.None },
+                    .None => Option.None,
+                },
+            }
+            let v3: Option<str> = match v2 {
+                .Some(x) => Option.Some(x),
+                .None => match headers_get(req_headers, hname) {
+                    .Some(x) => if x.len() > 0u64 { Option.Some(x) } else { Option.None },
+                    .None => Option.None,
+                },
+            }
+            v3 ?? remote_ip.clone()
+        },
+    }
+
+    let dec: ratelimit.Decision = try {
+        rl.limiter.check_str(key_str.clone(), now_ns)?
+    } catch {
+        _ => ratelimit.Decision.ExceedsBurst,
+    }
+
+    match dec {
+        ratelimit.Decision.Allowed => {
+            let rem_u64: u64 = rl.limiter.available_tokens_str(key_str, now_ns)
+            let rem: u32 = if rem_u64 > 4_294_967_295u64 { 4_294_967_295u32 } else { rem_u64.to_u32() }
+            RateLimitDecision { allowed: true, remaining: rem, retry_after_secs: 0u64 }
+        },
+        ratelimit.Decision.Denied { retry_after_ns } => {
+            let secs: u64 = std.num.max<u64>((retry_after_ns + 999_999_999u64) / 1_000_000_000u64, 1u64)
+            RateLimitDecision { allowed: false, remaining: 0u32, retry_after_secs: secs }
+        },
+        ratelimit.Decision.ExceedsBurst => {
+            RateLimitDecision { allowed: false, remaining: 0u32, retry_after_secs: 1u64 }
+        },
+    }
+}

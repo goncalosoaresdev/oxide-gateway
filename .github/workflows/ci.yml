@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    name: Format, Clippy, Tests & Container Build
+    name: Blood Check, Tests & Container Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,7 +45,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run rustfmt, clippy, and unit/integration tests
+      - name: Run blood check and unit/integration tests
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -54,8 +54,8 @@ jobs:
           load: false
           push: false
           build-args: |
-            CARGO_LTO=thin
-            CARGO_CGU=16
+            BLOOD_LTO=thin
+            ENABLE_PGO=0
           cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
           cache-to: ${{ steps.meta.outputs.cache_to }}
 
@@ -69,8 +69,8 @@ jobs:
           push: false
           tags: oxide-gateway:ci
           build-args: |
-            CARGO_LTO=thin
-            CARGO_CGU=16
+            BLOOD_LTO=thin
+            ENABLE_PGO=0
           cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
 
       - name: Smoke-test config validation in container

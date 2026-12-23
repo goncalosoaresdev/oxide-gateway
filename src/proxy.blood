@@ -1,0 +1,1585 @@
+namespace oxide_gateway
+
+/// Incoming HTTP request normalized for both HTTP/1.1 and HTTP/2 (`h2` / `h2c`).
+pub struct InboundRequest {
+    pub method: str,
+    pub path: str,
+    pub query: Option<str>,
+    pub headers: Vec<HeaderPair>,
+    pub body: Vec<u8>,
+}
+
+/// Normalized HTTP response produced by the gateway pipeline.
+pub struct GatewayResponse {
+    pub status: u16,
+    pub headers: Vec<HeaderPair>,
+    pub body: Vec<u8>,
+}
+
+/// Sharded cache-line-padded atomic counters for zero-contention telemetry.
+pub struct GatewayCounters {
+    pub total_requests: ShardedCounter,
+    pub proxied_requests: ShardedCounter,
+    pub healthz_hits: ShardedCounter,
+    pub route_not_found: std.sync.Atomic<u64>,
+    pub rate_limited: std.sync.Atomic<u64>,
+    pub overload_sheds: std.sync.Atomic<u64>,
+    pub body_too_large: std.sync.Atomic<u64>,
+    pub upstream_errors: std.sync.Atomic<u64>,
+    pub upstream_timeouts: std.sync.Atomic<u64>,
+    pub retries_performed: std.sync.Atomic<u64>,
+    pub hedged_requests: std.sync.Atomic<u64>,
+}
+
+pub fn new_gateway_counters() -> GatewayCounters {
+    GatewayCounters {
+        total_requests: new_sharded_counter(),
+        proxied_requests: new_sharded_counter(),
+        healthz_hits: new_sharded_counter(),
+        route_not_found: std.sync.Atomic.new<u64>(0u64),
+        rate_limited: std.sync.Atomic.new<u64>(0u64),
+        overload_sheds: std.sync.Atomic.new<u64>(0u64),
+        body_too_large: std.sync.Atomic.new<u64>(0u64),
+        upstream_errors: std.sync.Atomic.new<u64>(0u64),
+        upstream_timeouts: std.sync.Atomic.new<u64>(0u64),
+        retries_performed: std.sync.Atomic.new<u64>(0u64),
+        hedged_requests: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Immutable compiled routing, upstream, auth, rate-limit, and edge-cache snapshot.
+/// Swapped atomically on `SIGHUP` or `POST /_oxide/reload`.
+pub struct RuntimeSnapshot {
+    pub config: GatewayConfig,
+    pub router: Router,
+    pub upstreams: Vec<std.sync.Shared<UpstreamCluster>>,
+    pub auth_policies: Vec<std.sync.Shared<CompiledAuthPolicy>>,
+    pub rate_limiters: Vec<Option<std.sync.Shared<RouteRateLimiter>>>,
+    pub edge_caches: Vec<Option<std.sync.Shared<RouteEdgeCache>>>,
+    pub route_latencies: Vec<std.sync.Shared<RouteLatencyMetrics>>,
+    pub global_cors: Option<CompiledCors>,
+    pub request_id_header: str,
+    pub healthz_ok_body: Vec<u8>,
+    pub healthz_draining_body: Vec<u8>,
+    pub stop_bg: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn release_runtime_snapshot(move snap: RuntimeSnapshot) {
+    let RuntimeSnapshot {
+        upstreams,
+        auth_policies,
+        rate_limiters,
+        edge_caches,
+        route_latencies,
+        stop_bg,
+        ..
+    } = move snap
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_bg, |a: std.sync.Atomic<bool>| {
+        a.store(true, std.sync.Ordering.Release)
+    })
+    stop_bg.release()
+    Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| {
+        release_shared_cluster(move c)
+    })
+    Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+        std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move ap: CompiledAuthPolicy| {
+            release_auth_policy(move ap)
+        })
+    })
+    Vec.drain_with<Option<std.sync.Shared<RouteRateLimiter>>>(move rate_limiters, |move opt: Option<std.sync.Shared<RouteRateLimiter>>| {
+        if move opt is .Some(rl) {
+            std.sync.Shared.release_with<RouteRateLimiter>(move rl, |move r: RouteRateLimiter| {
+                release_route_rate_limiter(move r)
+            })
+        }
+    })
+    Vec.drain_with<Option<std.sync.Shared<RouteEdgeCache>>>(move edge_caches, |move opt: Option<std.sync.Shared<RouteEdgeCache>>| {
+        if move opt is .Some(ec) {
+            std.sync.Shared.release_with<RouteEdgeCache>(move ec, |move c: RouteEdgeCache| {
+                let RouteEdgeCache { store, meta, .. } = move c
+                store.close()
+                std.sync.Shared.release_mutex<TagIndexState>(move meta)
+            })
+        }
+    })
+    Vec.drain_with<std.sync.Shared<RouteLatencyMetrics>>(move route_latencies, |move m: std.sync.Shared<RouteLatencyMetrics>| {
+        m.release()
+    })
+}
+
+pub fn release_shared_snapshot(move s: std.sync.Shared<RuntimeSnapshot>) {
+    std.sync.Shared.release_with<RuntimeSnapshot>(move s, |move snap: RuntimeSnapshot| {
+        release_runtime_snapshot(move snap)
+    })
+}
+
+pub fn compile_runtime_snapshot(config: GatewayConfig) -> RuntimeSnapshot needs { std.sys.Fs } fails { ConfigError } {
+    let upstreams: Vec<std.sync.Shared<UpstreamCluster>> = Vec.new_linear<std.sync.Shared<UpstreamCluster>>()
+    let upstream_names: Vec<str> = Vec.with_capacity<str>(config.upstreams.len())
+    let upstream_hedges: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(config.upstreams.len())
+    let ui: u64 = 0u64
+    while ui < config.upstreams.len() {
+        let ucfg: UpstreamConfig = config.upstreams[ui].clone()
+        let cl: UpstreamCluster = try {
+            build_upstream_cluster(ucfg.clone())?
+        } catch {
+            err => {
+                Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| {
+                    release_shared_cluster(move c)
+                })
+                fail err
+            },
+        }
+        upstream_names.push(cl.name.clone())
+        upstream_hedges.push(cl.hedge_after_ms)
+        upstreams.push_linear(std.sync.Shared.new(move cl))
+        ui += 1u64
+    }
+
+    let auth_policies: Vec<std.sync.Shared<CompiledAuthPolicy>> = Vec.new_linear<std.sync.Shared<CompiledAuthPolicy>>()
+    let auth_names: Vec<str> = Vec.with_capacity<str>(config.auth.len())
+    let ai: u64 = 0u64
+    while ai < config.auth.len() {
+        let acfg: AuthPolicyConfig = config.auth[ai].clone()
+        let ap: CompiledAuthPolicy = try {
+            compile_auth_policy(acfg, upstream_names.clone())?
+        } catch {
+            err => {
+                Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| {
+                    release_shared_cluster(move c)
+                })
+                Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+                    std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move x: CompiledAuthPolicy| {
+                        release_auth_policy(move x)
+                    })
+                })
+                fail err
+            },
+        }
+        auth_names.push(ap.name.clone())
+        auth_policies.push_linear(std.sync.Shared.new(move ap))
+        ai += 1u64
+    }
+
+    let rate_limiters: Vec<Option<std.sync.Shared<RouteRateLimiter>>> = Vec.new_linear<Option<std.sync.Shared<RouteRateLimiter>>>()
+    let edge_caches: Vec<Option<std.sync.Shared<RouteEdgeCache>>> = Vec.new_linear<Option<std.sync.Shared<RouteEdgeCache>>>()
+    let route_latencies: Vec<std.sync.Shared<RouteLatencyMetrics>> = Vec.new_linear<std.sync.Shared<RouteLatencyMetrics>>()
+
+    let ri: u64 = 0u64
+    while ri < config.routes.len() {
+        let rcfg: RouteConfig = config.routes[ri].clone()
+        let rl_opt: Option<std.sync.Shared<RouteRateLimiter>> = match rcfg.rate_limit.clone() {
+            .Some(rlc) => try {
+                Option.Some(std.sync.Shared.new(new_route_rate_limiter(rlc)?))
+            } catch {
+                err => {
+                    Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| { release_shared_cluster(move c) })
+                    Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+                        std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move x: CompiledAuthPolicy| { release_auth_policy(move x) })
+                    })
+                    Vec.drain_with<Option<std.sync.Shared<RouteRateLimiter>>>(move rate_limiters, |move o: Option<std.sync.Shared<RouteRateLimiter>>| {
+                        if move o is .Some(x) { std.sync.Shared.release_with<RouteRateLimiter>(move x, |move r: RouteRateLimiter| { release_route_rate_limiter(move r) }) }
+                    })
+                    Vec.drain_with<Option<std.sync.Shared<RouteEdgeCache>>>(move edge_caches, |move o: Option<std.sync.Shared<RouteEdgeCache>>| {
+                        if move o is .Some(ec) {
+                            std.sync.Shared.release_with<RouteEdgeCache>(move ec, |move c: RouteEdgeCache| {
+                                let RouteEdgeCache { store, meta, .. } = move c
+                                store.close()
+                                std.sync.Shared.release_mutex<TagIndexState>(move meta)
+                            })
+                        }
+                    })
+                    Vec.drain_with<std.sync.Shared<RouteLatencyMetrics>>(move route_latencies, |move m: std.sync.Shared<RouteLatencyMetrics>| { m.release() })
+                    fail err
+                },
+            },
+            .None => Option.None,
+        }
+        rate_limiters.push_linear(move rl_opt)
+
+        let ec_opt: Option<std.sync.Shared<RouteEdgeCache>> = match rcfg.cache.clone() {
+            .Some(cc) => try {
+                Option.Some(std.sync.Shared.new(new_route_edge_cache(ri, cc)?))
+            } catch {
+                err => {
+                    Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| { release_shared_cluster(move c) })
+                    Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+                        std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move x: CompiledAuthPolicy| { release_auth_policy(move x) })
+                    })
+                    Vec.drain_with<Option<std.sync.Shared<RouteRateLimiter>>>(move rate_limiters, |move o: Option<std.sync.Shared<RouteRateLimiter>>| {
+                        if move o is .Some(x) { std.sync.Shared.release_with<RouteRateLimiter>(move x, |move r: RouteRateLimiter| { release_route_rate_limiter(move r) }) }
+                    })
+                    Vec.drain_with<Option<std.sync.Shared<RouteEdgeCache>>>(move edge_caches, |move o: Option<std.sync.Shared<RouteEdgeCache>>| {
+                        if move o is .Some(ec) {
+                            std.sync.Shared.release_with<RouteEdgeCache>(move ec, |move c: RouteEdgeCache| {
+                                let RouteEdgeCache { store, meta, .. } = move c
+                                store.close()
+                                std.sync.Shared.release_mutex<TagIndexState>(move meta)
+                            })
+                        }
+                    })
+                    Vec.drain_with<std.sync.Shared<RouteLatencyMetrics>>(move route_latencies, |move m: std.sync.Shared<RouteLatencyMetrics>| { m.release() })
+                    fail err
+                },
+            },
+            .None => Option.None,
+        }
+        edge_caches.push_linear(move ec_opt)
+        route_latencies.push_linear(std.sync.Shared.new(new_route_latency_metrics()))
+        ri += 1u64
+    }
+
+    let global_cors: Option<CompiledCors> = match config.cors.clone() {
+        .Some(c) => try {
+            Option.Some(compile_cors(c)?)
+        } catch {
+            err => {
+                Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| { release_shared_cluster(move c) })
+                Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+                    std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move x: CompiledAuthPolicy| { release_auth_policy(move x) })
+                })
+                Vec.drain_with<Option<std.sync.Shared<RouteRateLimiter>>>(move rate_limiters, |move o: Option<std.sync.Shared<RouteRateLimiter>>| {
+                        if move o is .Some(x) { std.sync.Shared.release_with<RouteRateLimiter>(move x, |move r: RouteRateLimiter| { release_route_rate_limiter(move r) }) }
+                    })
+                Vec.drain_with<Option<std.sync.Shared<RouteEdgeCache>>>(move edge_caches, |move o: Option<std.sync.Shared<RouteEdgeCache>>| {
+                    if move o is .Some(ec) {
+                        std.sync.Shared.release_with<RouteEdgeCache>(move ec, |move c: RouteEdgeCache| {
+                            let RouteEdgeCache { store, meta, .. } = move c
+                            store.close()
+                            std.sync.Shared.release_mutex<TagIndexState>(move meta)
+                        })
+                    }
+                })
+                Vec.drain_with<std.sync.Shared<RouteLatencyMetrics>>(move route_latencies, |move m: std.sync.Shared<RouteLatencyMetrics>| { m.release() })
+                fail err
+            },
+        },
+        .None => Option.None,
+    }
+
+    let router: Router = try {
+        compile_router(
+            config.routes.clone(),
+            upstream_names,
+            upstream_hedges,
+            auth_names,
+            global_cors.clone(),
+        )?
+    } catch {
+        err => {
+            Vec.drain_with<std.sync.Shared<UpstreamCluster>>(move upstreams, |move c: std.sync.Shared<UpstreamCluster>| { release_shared_cluster(move c) })
+            Vec.drain_with<std.sync.Shared<CompiledAuthPolicy>>(move auth_policies, |move p: std.sync.Shared<CompiledAuthPolicy>| {
+                std.sync.Shared.release_with<CompiledAuthPolicy>(move p, |move x: CompiledAuthPolicy| { release_auth_policy(move x) })
+            })
+            Vec.drain_with<Option<std.sync.Shared<RouteRateLimiter>>>(move rate_limiters, |move o: Option<std.sync.Shared<RouteRateLimiter>>| {
+                        if move o is .Some(x) { std.sync.Shared.release_with<RouteRateLimiter>(move x, |move r: RouteRateLimiter| { release_route_rate_limiter(move r) }) }
+                    })
+            Vec.drain_with<Option<std.sync.Shared<RouteEdgeCache>>>(move edge_caches, |move o: Option<std.sync.Shared<RouteEdgeCache>>| {
+                if move o is .Some(ec) {
+                    std.sync.Shared.release_with<RouteEdgeCache>(move ec, |move c: RouteEdgeCache| {
+                        let RouteEdgeCache { store, meta, .. } = move c
+                        store.close()
+                        std.sync.Shared.release_mutex<TagIndexState>(move meta)
+                    })
+                }
+            })
+            Vec.drain_with<std.sync.Shared<RouteLatencyMetrics>>(move route_latencies, |move m: std.sync.Shared<RouteLatencyMetrics>| { m.release() })
+            fail err
+        },
+    }
+
+    let svc: str = json_escape(config.server.service_name.clone())
+    let ok_body: Vec<u8> = std.bytes.of_str("{\"service\":\"$svc\",\"status\":\"ok\"}")
+    let dr_body: Vec<u8> = std.bytes.of_str("{\"service\":\"$svc\",\"status\":\"draining\"}")
+
+    RuntimeSnapshot {
+        request_id_header: to_ascii_lower(config.server.request_id_header.clone()),
+        config: config.clone(),
+        router,
+        upstreams: move upstreams,
+        auth_policies: move auth_policies,
+        rate_limiters: move rate_limiters,
+        edge_caches: move edge_caches,
+        route_latencies: move route_latencies,
+        global_cors,
+        healthz_ok_body: ok_body,
+        healthz_draining_body: dr_body,
+        stop_bg: std.sync.Shared.new(std.sync.Atomic.new<bool>(false)),
+    }
+}
+
+pub fn json_error_response(
+    status: u16,
+    code: str,
+    message: str,
+    request_id_header: str,
+    request_id: str,
+) -> GatewayResponse {
+    let body_str: str = "{\"error\":\"${json_escape(code)}\",\"message\":\"${json_escape(message)}\"}"
+    let hdrs: Vec<HeaderPair> = Vec.new()
+    headers_set(mut hdrs, HDR_CONTENT_TYPE, "application/json")
+    headers_set(mut hdrs, request_id_header, request_id)
+    GatewayResponse {
+        status,
+        headers: hdrs,
+        body: std.bytes.of_str(body_str),
+    }
+}
+
+pub fn snapshot_close_upstream_pools(snap: RuntimeSnapshot) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < snap.upstreams.len() {
+        std.sync.Shared.with<UpstreamCluster, ()>(snap.upstreams[i], |cl: UpstreamCluster| {
+            let nodes: Vec<std.sync.Shared<UpstreamNode>> = cluster_snapshot_nodes(cl)
+            let ni: u64 = 0u64
+            while ni < nodes.len() {
+                std.sync.Shared.with<UpstreamNode, ()>(nodes[ni], |nd: UpstreamNode| {
+                    node_close_pools(nd)
+                })
+                ni += 1u64
+            }
+            release_node_vec(move nodes)
+        })
+        i += 1u64
+    }
+}
+
+pub fn snapshot_purge_all_caches(snap: RuntimeSnapshot) {
+    let ai: u64 = 0u64
+    while ai < snap.auth_policies.len() {
+        std.sync.Shared.with<CompiledAuthPolicy, ()>(snap.auth_policies[ai], |p: CompiledAuthPolicy| {
+            auth_policy_purge_cache(p)
+        })
+        ai += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < snap.edge_caches.len() {
+        if snap.edge_caches[ei] is .Some(ec) {
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec, |c: RouteEdgeCache| {
+                edge_cache_purge_all(c)
+            })
+        }
+        ei += 1u64
+    }
+}
+
+pub fn snapshot_purge_edge_tags(snap: RuntimeSnapshot, tags: Vec<str>) -> u64 {
+    if tags.len() == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < snap.edge_caches.len() {
+        if snap.edge_caches[ei] is .Some(ec) {
+            let ev: u64 = std.sync.Shared.with<RouteEdgeCache, u64>(ec, |c: RouteEdgeCache| -> u64 {
+                edge_cache_purge_tags(c, tags.clone())
+            })
+            total += ev
+        }
+        ei += 1u64
+    }
+    total
+}
+
+pub fn snapshot_edge_cache_totals(snap: RuntimeSnapshot) -> (u64, u64, u64, u64, u64) {
+    let hits: u64 = 0u64
+    let stale: u64 = 0u64
+    let coal: u64 = 0u64
+    let misses: u64 = 0u64
+    let purges: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < snap.edge_caches.len() {
+        if snap.edge_caches[ei] is .Some(ec) {
+            let (h, st, co, mi, pu) = std.sync.Shared.with<RouteEdgeCache, (u64, u64, u64, u64, u64)>(
+                ec,
+                |c: RouteEdgeCache| -> (u64, u64, u64, u64, u64) {
+                    (
+                        sharded_load(c.hits),
+                        sharded_load(c.stale_hits),
+                        c.coalesced_hits.load(std.sync.Ordering.Relaxed),
+                        c.misses.load(std.sync.Ordering.Relaxed),
+                        c.tag_purges.load(std.sync.Ordering.Relaxed),
+                    )
+                },
+            )
+            hits += h; stale += st; coal += co; misses += mi; purges += pu
+        }
+        ei += 1u64
+    }
+    (hits, stale, coal, misses, purges)
+}
+
+pub fn compute_target_path_and_query(path: str, query: Option<str>, strip_prefix: Option<str>) -> str {
+    let base: str = match strip_prefix {
+        .Some(pf) => match strip_prefix_str(path.clone(), pf.clone()) {
+            .Some(rest) => {
+                if rest.len() == 0u64 {
+                    "/"
+                } else if rest.starts_with("/") {
+                    rest
+                } else {
+                    "/$rest"
+                }
+            },
+            .None => path.clone(),
+        },
+        .None => if path.len() == 0u64 { "/" } else { path.clone() },
+    }
+    match query {
+        .Some(q) => if q.len() > 0u64 { "$base?$q" } else { base },
+        .None => base,
+    }
+}
+
+priv fn sanitize_and_forward_headers(
+    mut headers: Vec<HeaderPair>,
+    remote_ip: str,
+    request_id: str,
+    request_id_header: str,
+    trust_forwarded: bool,
+    is_tls: bool,
+    strip_headers: Vec<str>,
+) {
+    strip_hop_by_hop(mut headers)
+    headers_remove(mut headers, HDR_X_OXIDE_DEADLINE_MS)
+    let si: u64 = 0u64
+    while si < strip_headers.len() {
+        headers_remove(mut headers, strip_headers[si].clone())
+        si += 1u64
+    }
+
+    if !trust_forwarded || !headers_contains(headers.clone(), HDR_X_REAL_IP) {
+        headers_set(mut headers, HDR_X_REAL_IP, remote_ip.clone())
+    }
+
+    if trust_forwarded {
+        match headers_get(headers.clone(), HDR_X_FORWARDED_FOR) {
+            .Some(prev) => {
+                if trim_ascii(prev.clone()).len() > 0u64 {
+                    headers_set(mut headers, HDR_X_FORWARDED_FOR, "$prev, $remote_ip")
+                } else {
+                    headers_set(mut headers, HDR_X_FORWARDED_FOR, remote_ip.clone())
+                }
+            },
+            .None => headers_set(mut headers, HDR_X_FORWARDED_FOR, remote_ip.clone()),
+        }
+    } else {
+        headers_set(mut headers, HDR_X_FORWARDED_FOR, remote_ip.clone())
+    }
+
+    if !trust_forwarded || !headers_contains(headers.clone(), HDR_X_FORWARDED_PROTO) {
+        headers_set(mut headers, HDR_X_FORWARDED_PROTO, if is_tls { "https" } else { "http" })
+    }
+
+    headers_set(mut headers, request_id_header, request_id)
+}
+
+priv fn apply_post_headers(
+    mut resp: GatewayResponse,
+    auth_outcome: Option<AuthOutcome>,
+    route: CompiledRoute,
+    rl_remaining: Option<u32>,
+) {
+    if auth_outcome is .Some(ao) {
+        let i: u64 = 0u64
+        while i < ao.expose_headers.len() {
+            headers_set(mut resp.headers, ao.expose_headers[i].name.clone(), ao.expose_headers[i].value.clone())
+            i += 1u64
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < route.add_response_headers.len() {
+        headers_set(mut resp.headers, route.add_response_headers[ri].name.clone(), route.add_response_headers[ri].value.clone())
+        ri += 1u64
+    }
+    if rl_remaining is .Some(rem) {
+        headers_set(mut resp.headers, HDR_X_RATELIMIT_REMAINING, "$rem")
+    }
+}
+
+priv fn apply_inband_cache_purge(snap: RuntimeSnapshot, resp_headers: Vec<HeaderPair>) {
+    let .Some(raw) = headers_get(resp_headers, HDR_X_OXIDE_PURGE_TAGS) else { return }
+    let tags: Vec<str> = split_csv(raw)
+    if tags.len() > 0u64 {
+        let _ = snapshot_purge_edge_tags(snap, tags)
+    }
+}
+
+/// Core reverse-proxy pipeline for a matched route.
+pub fn proxy_request(
+    snap: RuntimeSnapshot,
+    counters: GatewayCounters,
+    req: InboundRequest,
+    remote_ip: str,
+    request_id: str,
+    is_tls: bool,
+    stripe: u64,
+    log_json: bool,
+) -> GatewayResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let req_started_ns: u64 = monotonic_ns()
+    let req_id_hdr: str = snap.request_id_header.clone()
+
+    let ridx_opt: Option<u64> = router_match(snap.router, req.method.clone(), req.path.clone())
+    let .Some(route_idx) = ridx_opt else {
+        if snap.global_cors is .Some(gc) {
+            if cors_try_handle_preflight(gc, req.method.clone(), req.headers.clone(), req_id_hdr.clone(), request_id.clone()) is .Some(pf) {
+                return GatewayResponse { status: pf.status, headers: pf.headers, body: Vec.new() }
+            }
+        }
+        let _ = counters.route_not_found.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let resp: GatewayResponse = json_error_response(
+            404u16,
+            "route_not_found",
+            "No gateway route matches the requested path",
+            req_id_hdr,
+            request_id,
+        )
+        if snap.global_cors is .Some(gc) {
+            cors_apply_response_headers(gc, headers_get(req.headers, HDR_ORIGIN), mut resp.headers)
+        }
+        return resp
+    }
+
+    let route: CompiledRoute = snap.router.routes[route_idx].clone()
+    let req_origin: Option<str> = if route.cors is .Some(_) {
+        headers_get(req.headers.clone(), HDR_ORIGIN)
+    } else {
+        Option.None
+    }
+
+    if route.cors is .Some(rcors) {
+        if cors_try_handle_preflight(rcors, req.method.clone(), req.headers.clone(), req_id_hdr.clone(), request_id.clone()) is .Some(pf) {
+            let elapsed: u64 = monotonic_ns() - req_started_ns
+            std.sync.Shared.with<RouteLatencyMetrics, ()>(snap.route_latencies[route_idx], |m: RouteLatencyMetrics| {
+                route_latency_observe(m, pf.status, elapsed)
+            })
+            return GatewayResponse { status: pf.status, headers: pf.headers, body: Vec.new() }
+        }
+    }
+
+    let resp: GatewayResponse = execute_matched_route(
+        snap,
+        counters,
+        route.clone(),
+        req,
+        remote_ip,
+        request_id,
+        is_tls,
+        req_started_ns,
+        stripe,
+        log_json,
+    )
+
+    if route.cors is .Some(rcors) {
+        cors_apply_response_headers(rcors, req_origin, mut resp.headers)
+    }
+    let elapsed_ns: u64 = monotonic_ns() - req_started_ns
+    std.sync.Shared.with<RouteLatencyMetrics, ()>(snap.route_latencies[route_idx], |m: RouteLatencyMetrics| {
+        route_latency_observe(m, resp.status, elapsed_ns)
+    })
+    resp
+}
+
+priv fn execute_matched_route(
+    snap: RuntimeSnapshot,
+    counters: GatewayCounters,
+    route: CompiledRoute,
+    req: InboundRequest,
+    remote_ip: str,
+    request_id: str,
+    is_tls: bool,
+    req_started_ns: u64,
+    stripe: u64,
+    log_json: bool,
+) -> GatewayResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let req_id_hdr: str = snap.request_id_header.clone()
+
+    // 0. Enforce max_body_bytes
+    let max_body: u64 = snap.config.server.max_body_bytes
+    if req.body.len() > max_body {
+        let _ = counters.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        return json_error_response(413u16, "payload_too_large", "Request body exceeds gateway limit", req_id_hdr, request_id)
+    }
+    if headers_get(req.headers.clone(), HDR_CONTENT_LENGTH) is .Some(cl_s) {
+        if parse_u64_simple(cl_s) is .Some(cl) {
+            if cl > max_body {
+                let _ = counters.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return json_error_response(413u16, "payload_too_large", "Request body exceeds gateway limit", req_id_hdr, request_id)
+            }
+        }
+    }
+
+    // 1. 3-tier Auth verification
+    let auth_outcome: Option<AuthOutcome> = Option.None
+    let auth_was_cached: bool = true
+    if route.auth_idx is .Some(aidx) {
+        let orig_uri: str = compute_target_path_and_query(req.path.clone(), req.query.clone(), Option.None)
+        let dec: AuthDecision = std.sync.Shared.with<CompiledAuthPolicy, AuthDecision>(
+            snap.auth_policies[aidx],
+            |policy: CompiledAuthPolicy| -> AuthDecision {
+                auth_verify(
+                    policy,
+                    req.headers.clone(),
+                    orig_uri,
+                    request_id.clone(),
+                    req_id_hdr.clone(),
+                    snap.upstreams,
+                    stripe,
+                    log_json,
+                )
+            },
+        )
+        match dec {
+            AuthDecision.Allow { outcome } => {
+                auth_was_cached = outcome.from_gateway_cache
+                auth_outcome = Option.Some(outcome)
+            },
+            AuthDecision.Deny { denied } => {
+                let hdrs: Vec<HeaderPair> = Vec.new()
+                headers_set(mut hdrs, req_id_hdr, request_id)
+                headers_set(mut hdrs, HDR_CONTENT_TYPE, denied.content_type ?? "application/json")
+                return GatewayResponse { status: denied.status, headers: hdrs, body: denied.body }
+            },
+            AuthDecision.UpstreamError { message } => {
+                let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                log_warn(log_json, "Auth verification failed on route '${route.name}': $message")
+                return json_error_response(502u16, "auth_upstream_error", "Authentication service unavailable", req_id_hdr, request_id)
+            },
+        }
+    }
+
+    let auth_inject: Vec<HeaderPair> = match auth_outcome.clone() {
+        .Some(ao) => ao.inject_headers,
+        .None => Vec.new(),
+    }
+
+    // 2. GCRA Rate Limiting
+    let rl_remaining: Option<u32> = Option.None
+    if route.rate_limiter_idx is .Some(rlidx) {
+        if snap.rate_limiters[rlidx] is .Some(rl_shared) {
+            let dec: RateLimitDecision = std.sync.Shared.with<RouteRateLimiter, RateLimitDecision>(
+                rl_shared,
+                |rl: RouteRateLimiter| -> RateLimitDecision {
+                    rate_limiter_check(
+                        rl,
+                        remote_ip.clone(),
+                        req.headers.clone(),
+                        auth_inject.clone(),
+                        route.add_request_headers.clone(),
+                        req_started_ns,
+                    )
+                },
+            )
+            if !dec.allowed {
+                let _ = counters.rate_limited.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let resp: GatewayResponse = json_error_response(429u16, "rate_limit_exceeded", "Too many requests", req_id_hdr, request_id)
+                headers_set(mut resp.headers, HDR_RETRY_AFTER, "${dec.retry_after_secs}")
+                headers_set(mut resp.headers, HDR_X_RATELIMIT_REMAINING, "0")
+                return resp
+            }
+            rl_remaining = Option.Some(dec.remaining)
+        }
+    }
+
+    let client_enc: ClientEncoding = if route.edge_cache_idx is .Some(_) || route.compress {
+        negotiate_encoding(headers_get(req.headers.clone(), HDR_ACCEPT_ENCODING))
+    } else {
+        ClientEncoding.Identity
+    }
+
+    // 3. Edge Cache HIT / SWR fast path
+    let pending_cache_key: Option<str> = Option.None
+    let pending_inm: Option<str> = Option.None
+    let stale_fallback: Option<CachedResponse> = Option.None
+
+    if route.edge_cache_idx is .Some(ecidx) {
+        if snap.edge_caches[ecidx] is .Some(ec_shared) {
+            let eligible: bool = std.sync.Shared.with<RouteEdgeCache, bool>(ec_shared, |ec: RouteEdgeCache| -> bool {
+                edge_cache_is_request_eligible(ec, req.method.clone(), req.headers.clone())
+            })
+            if eligible {
+                let pq_orig: str = compute_target_path_and_query(req.path.clone(), req.query.clone(), Option.None)
+                let cache_key: str = std.sync.Shared.with<RouteEdgeCache, str>(ec_shared, |ec: RouteEdgeCache| -> str {
+                    edge_cache_compute_key(
+                        ec,
+                        headers_get(req.headers.clone(), HDR_HOST),
+                        pq_orig,
+                        req.headers.clone(),
+                        auth_inject.clone(),
+                        route.add_request_headers.clone(),
+                    )
+                })
+                let inm: Option<str> = headers_get(req.headers.clone(), HDR_IF_NONE_MATCH)
+                let lookup: EdgeCacheLookup = std.sync.Shared.with<RouteEdgeCache, EdgeCacheLookup>(
+                    ec_shared,
+                    |ec: RouteEdgeCache| -> EdgeCacheLookup {
+                        edge_cache_lookup_fast(ec, cache_key.clone(), req_started_ns, stripe)
+                    },
+                )
+                match lookup {
+                    EdgeCacheLookup.Fresh { entry } => {
+                        let ur: UpstreamResponse = build_cached_http_response(
+                            entry,
+                            client_enc,
+                            inm,
+                            eq_ci(req.method, "HEAD"),
+                            req_id_hdr,
+                            request_id,
+                            "HIT",
+                        )
+                        let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                        apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+                        return resp
+                    },
+                    EdgeCacheLookup.StaleRevalidate { entry, trigger_refresh } => {
+                        let ur: UpstreamResponse = build_cached_http_response(
+                            entry,
+                            client_enc,
+                            inm,
+                            eq_ci(req.method.clone(), "HEAD"),
+                            req_id_hdr.clone(),
+                            request_id.clone(),
+                            "STALE",
+                        )
+                        let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                        apply_post_headers(mut resp, auth_outcome.clone(), route.clone(), rl_remaining)
+
+                        if trigger_refresh {
+                            // Synchronous lightweight refresh for SWR (or backgrounded via detached task when possible)
+                            let target_pq: str = compute_target_path_and_query(req.path.clone(), req.query.clone(), route.strip_prefix.clone())
+                            let bg_hdrs: Vec<HeaderPair> = req.headers.clone()
+                            let strips: Vec<str> = match auth_outcome.clone() {
+                                .Some(ao) => ao.remaining_strip_headers,
+                                .None => Vec.new(),
+                            }
+                            sanitize_and_forward_headers(
+                                mut bg_hdrs,
+                                remote_ip.clone(),
+                                request_id.clone(),
+                                req_id_hdr.clone(),
+                                snap.config.server.trust_forwarded_headers,
+                                is_tls,
+                                strips,
+                            )
+                            let ii: u64 = 0u64
+                            while ii < auth_inject.len() {
+                                headers_set(mut bg_hdrs, auth_inject[ii].name.clone(), auth_inject[ii].value.clone())
+                                ii += 1u64
+                            }
+                            let ri2: u64 = 0u64
+                            while ri2 < route.add_request_headers.len() {
+                                headers_set(mut bg_hdrs, route.add_request_headers[ri2].name.clone(), route.add_request_headers[ri2].value.clone())
+                                ri2 += 1u64
+                            }
+                            refresh_swr_entry(
+                                ec_shared,
+                                snap.upstreams[route.upstream_idx],
+                                route.timeout_ms,
+                                snap.config.server.propagate_deadline,
+                                cache_key,
+                                req.method,
+                                target_pq,
+                                mut bg_hdrs,
+                            )
+                        }
+                        return resp
+                    },
+                    EdgeCacheLookup.StaleErrorFallback { entry } => {
+                        pending_cache_key = Option.Some(cache_key)
+                        pending_inm = inm
+                        stale_fallback = Option.Some(entry)
+                    },
+                    EdgeCacheLookup.Miss => {
+                        pending_cache_key = Option.Some(cache_key)
+                        pending_inm = inm
+                    },
+                }
+            }
+        }
+    }
+
+    // 4. Sanitize & enrich incoming headers
+    let out_headers: Vec<HeaderPair> = req.headers.clone()
+    let is_idempotent_empty: bool = (eq_ci(req.method.clone(), "GET") || eq_ci(req.method.clone(), "HEAD") || eq_ci(req.method.clone(), "OPTIONS"))
+        && req.body.len() == 0u64
+
+    let strip_headers: Vec<str> = match auth_outcome.clone() {
+        .Some(ao) => ao.remaining_strip_headers,
+        .None => Vec.new(),
+    }
+    sanitize_and_forward_headers(
+        mut out_headers,
+        remote_ip,
+        request_id.clone(),
+        req_id_hdr.clone(),
+        snap.config.server.trust_forwarded_headers,
+        is_tls,
+        strip_headers,
+    )
+    let ii: u64 = 0u64
+    while ii < auth_inject.len() {
+        headers_set(mut out_headers, auth_inject[ii].name.clone(), auth_inject[ii].value.clone())
+        ii += 1u64
+    }
+    let rhi: u64 = 0u64
+    while rhi < route.add_request_headers.len() {
+        headers_set(mut out_headers, route.add_request_headers[rhi].name.clone(), route.add_request_headers[rhi].value.clone())
+        rhi += 1u64
+    }
+
+    let target_pq: str = compute_target_path_and_query(req.path, req.query, route.strip_prefix.clone())
+
+    // 5. Edge Cache MISS / singleflight coalescing / SIE path
+    if pending_cache_key is .Some(ckey) {
+        if route.edge_cache_idx is .Some(ecidx) {
+            if snap.edge_caches[ecidx] is .Some(ec_shared) {
+                return handle_edge_cache_miss(
+                    snap,
+                    ec_shared,
+                    ckey,
+                    client_enc,
+                    pending_inm,
+                    stale_fallback,
+                    route,
+                    counters,
+                    req.method,
+                    target_pq,
+                    out_headers,
+                    req_id_hdr,
+                    request_id,
+                    auth_outcome,
+                    rl_remaining,
+                    req_started_ns,
+                    auth_was_cached,
+                    stripe,
+                )
+            }
+        }
+    }
+
+    // 6. Standard upstream proxy dispatch (with retries / hedging / buffering & edge compression)
+    match dispatch_upstream(
+        snap.upstreams[route.upstream_idx],
+        route.clone(),
+        counters,
+        req.method.clone(),
+        target_pq,
+        mut out_headers,
+        req.body,
+        is_idempotent_empty,
+        req_id_hdr.clone(),
+        request_id.clone(),
+        req_started_ns,
+        auth_was_cached,
+        snap.config.server.propagate_deadline,
+        stripe,
+    ) {
+        Result.Ok(up_resp) => {
+            apply_inband_cache_purge(snap, up_resp.headers.clone())
+            finalize_proxied_response(
+                up_resp,
+                req.method,
+                client_enc,
+                req_id_hdr,
+                request_id,
+                auth_outcome,
+                route,
+                rl_remaining,
+            )
+        },
+        Result.Err(err_resp) => err_resp,
+    }
+}
+
+priv fn refresh_swr_entry(
+    ec_shared: std.sync.Shared<RouteEdgeCache>,
+    cluster_shared: std.sync.Shared<UpstreamCluster>,
+    route_timeout_ms: Option<u64>,
+    propagate_deadline: bool,
+    cache_key: str,
+    method: str,
+    target_pq: str,
+    mut headers: Vec<HeaderPair>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let now_ms: u64 = monotonic_ms()
+    let (picked, timeout_ms, is_h2c) = std.sync.Shared.with<UpstreamCluster, (PickOutcome, u64, bool)>(
+        cluster_shared,
+        |cl: UpstreamCluster| -> (PickOutcome, u64, bool) {
+            let tmo: u64 = route_timeout_ms ?? cl.request_timeout_ms
+            (cluster_pick_node_with_backpressure(cl, Option.None, now_ms), tmo, cl.protocol == UpstreamProtocol.H2c)
+        },
+    )
+    let node_shared: std.sync.Shared<UpstreamNode> = match move picked {
+        PickOutcome.Selected { idx: _, node } => move node,
+        PickOutcome.Overloaded => {
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| { edge_cache_clear_revalidating(ec, cache_key.clone()) })
+            return
+        },
+        PickOutcome.Unavailable => {
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| { edge_cache_clear_revalidating(ec, cache_key.clone()) })
+            return
+        },
+    }
+    defer release_shared_node(move node_shared)
+
+    if propagate_deadline {
+        headers_set(mut headers, HDR_X_OXIDE_DEADLINE_MS, "${std.num.max<u64>(timeout_ms, 1u64)}")
+    }
+    let req: UpstreamRequest = UpstreamRequest { method: method.clone(), path_and_query: target_pq.clone(), headers: headers.clone(), body: Vec.new() }
+    let started_ns: u64 = monotonic_ns()
+    let resp_res: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamCluster, Result<UpstreamResponse, UpstreamSendError>>(
+        cluster_shared,
+        |cl: UpstreamCluster| -> Result<UpstreamResponse, UpstreamSendError> {
+            std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
+                node_shared,
+                |node: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+                    try { Result.Ok(cluster_send_request(cl, node, req, timeout_ms)?) }
+                    catch { err => Result.Err(err) }
+                },
+            )
+        },
+    )
+    match resp_res {
+        Result.Ok(up_resp) => {
+            let elapsed_us: u64 = (monotonic_ns() - started_ns) / 1000u64
+            std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                if headers_get(up_resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(ld) {
+                    node_apply_inband_load_header(node, ld)
+                }
+                node_record_success(node, elapsed_us)
+            })
+            let now_ns: u64 = monotonic_ns()
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                if edge_cache_response_ttl_policy(ec, up_resp.status, up_resp.headers.clone()) is .Some(policy) {
+                    if up_resp.body.len() <= ec.max_body_bytes {
+                        let stored_hdrs: Vec<HeaderPair> = up_resp.headers.clone()
+                        if headers_get(stored_hdrs.clone(), HDR_X_OXIDE_CACHE_TAGS) is .Some(rt) {
+                            edge_cache_register_tags(ec, cache_key.clone(), rt)
+                        }
+                        if !is_h2c { strip_hop_by_hop(mut stored_hdrs) }
+                        strip_internal_oxide_headers(mut stored_hdrs)
+                        let fresh: CachedResponse = make_cached_response(up_resp.status, stored_hdrs, up_resp.body, policy, ec.compress, now_ns)
+                        edge_cache_put(ec, cache_key.clone(), fresh, now_ns)
+                        return
+                    }
+                }
+                edge_cache_clear_revalidating(ec, cache_key.clone())
+            })
+        },
+        Result.Err(_) => {
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                edge_cache_clear_revalidating(ec, cache_key.clone())
+            })
+        },
+    }
+}
+
+priv fn handle_edge_cache_miss(
+    snap: RuntimeSnapshot,
+    ec_shared: std.sync.Shared<RouteEdgeCache>,
+    cache_key: str,
+    client_enc: ClientEncoding,
+    inm: Option<str>,
+    stale_fallback: Option<CachedResponse>,
+    route: CompiledRoute,
+    counters: GatewayCounters,
+    method: str,
+    target_pq: str,
+    out_headers: Vec<HeaderPair>,
+    req_id_hdr: str,
+    request_id: str,
+    auth_outcome: Option<AuthOutcome>,
+    rl_remaining: Option<u32>,
+    req_started_ns: u64,
+    auth_was_cached: bool,
+    stripe: u64,
+) -> GatewayResponse needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let head_only: bool = eq_ci(method.clone(), "HEAD")
+
+    // Singleflight: check if another request is already fetching this exact key
+    let is_leader: bool = std.sync.Shared.with<RouteEdgeCache, bool>(ec_shared, |ec: RouteEdgeCache| -> bool {
+        edge_cache_try_claim_singleflight(ec, cache_key.clone(), req_started_ns)
+    })
+
+    if !is_leader {
+        let wait_until_ns: u64 = monotonic_ns() + 5_000_000_000u64
+        while monotonic_ns() < wait_until_ns {
+            std.time.sleep(std.time.millis(2i64))
+            let cur_ns: u64 = monotonic_ns()
+            let hit_opt: Option<CachedResponse> = std.sync.Shared.with<RouteEdgeCache, Option<CachedResponse>>(
+                ec_shared,
+                |ec: RouteEdgeCache| -> Option<CachedResponse> {
+                    match edge_cache_get_raw(ec, cache_key.clone(), cur_ns) {
+                        .Some(e) => if cur_ns <= e.fresh_until_ns { Option.Some(e) } else { Option.None },
+                        .None => Option.None,
+                    }
+                },
+            )
+            if hit_opt is .Some(entry) {
+                std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                    let _ = ec.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                })
+                let ur: UpstreamResponse = build_cached_http_response(entry, client_enc, inm, head_only, req_id_hdr, request_id, "COALESCED")
+                let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+                return resp
+            }
+            let still_in: bool = std.sync.Shared.with<RouteEdgeCache, bool>(ec_shared, |ec: RouteEdgeCache| -> bool {
+                edge_cache_is_inflight(ec, cache_key.clone())
+            })
+            if !still_in { break }
+        }
+        // Leader finished: re-check cache once
+        let cur2: u64 = monotonic_ns()
+        let hit2: Option<CachedResponse> = std.sync.Shared.with<RouteEdgeCache, Option<CachedResponse>>(
+            ec_shared,
+            |ec: RouteEdgeCache| -> Option<CachedResponse> {
+                match edge_cache_get_raw(ec, cache_key.clone(), cur2) {
+                    .Some(e) => if cur2 <= e.fresh_until_ns { Option.Some(e) } else { Option.None },
+                    .None => Option.None,
+                }
+            },
+        )
+        if hit2 is .Some(entry) {
+            std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                let _ = ec.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            })
+            let ur: UpstreamResponse = build_cached_http_response(entry, client_enc, inm, head_only, req_id_hdr, request_id, "COALESCED")
+            let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+            apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+            return resp
+        }
+        let _ = std.sync.Shared.with<RouteEdgeCache, bool>(ec_shared, |ec: RouteEdgeCache| -> bool {
+            edge_cache_try_claim_singleflight(ec, cache_key.clone(), cur2)
+        })
+    }
+
+    defer {
+        std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+            edge_cache_release_singleflight(ec, cache_key.clone())
+        })
+    }
+
+    // Perform foreground fetch
+    let mut_hdrs: Vec<HeaderPair> = out_headers.clone()
+    let disp_res: Result<UpstreamResponse, GatewayResponse> = dispatch_upstream(
+        snap.upstreams[route.upstream_idx],
+        route.clone(),
+        counters,
+        method.clone(),
+        target_pq,
+        mut mut_hdrs,
+        Vec.new(),
+        true,
+        req_id_hdr.clone(),
+        request_id.clone(),
+        req_started_ns,
+        auth_was_cached,
+        snap.config.server.propagate_deadline,
+        stripe,
+    )
+
+    match disp_res {
+        Result.Ok(up_resp) => {
+            apply_inband_cache_purge(snap, up_resp.headers.clone())
+            if up_resp.status >= 500u16 {
+                if stale_fallback is .Some(stale) {
+                    let now_ns: u64 = monotonic_ns()
+                    std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                        sharded_inc(ec.stale_hits, stripe)
+                        edge_cache_put(ec, cache_key.clone(), stale.clone(), now_ns)
+                    })
+                    let ur: UpstreamResponse = build_cached_http_response(stale, client_enc, inm, head_only, req_id_hdr, request_id, "STALE-IF-ERROR")
+                    let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                    apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+                    return resp
+                }
+            }
+
+            let now_ns: u64 = monotonic_ns()
+            let stored_opt: Option<CachedResponse> = std.sync.Shared.with<RouteEdgeCache, Option<CachedResponse>>(
+                ec_shared,
+                |ec: RouteEdgeCache| -> Option<CachedResponse> {
+                    let _ = ec.misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    let .Some(policy) = edge_cache_response_ttl_policy(ec, up_resp.status, up_resp.headers.clone()) else {
+                        return Option.None
+                    }
+                    if up_resp.body.len() > ec.max_body_bytes {
+                        return Option.None
+                    }
+                    let hdrs: Vec<HeaderPair> = up_resp.headers.clone()
+                    if headers_get(hdrs.clone(), HDR_X_OXIDE_CACHE_TAGS) is .Some(raw_tags) {
+                        edge_cache_register_tags(ec, cache_key.clone(), raw_tags)
+                    }
+                    strip_hop_by_hop(mut hdrs)
+                    strip_internal_oxide_headers(mut hdrs)
+                    let entry: CachedResponse = make_cached_response(up_resp.status, hdrs, up_resp.body.clone(), policy, ec.compress, now_ns)
+                    edge_cache_put(ec, cache_key.clone(), entry.clone(), now_ns)
+                    Option.Some(entry)
+                },
+            )
+            match stored_opt {
+                .Some(entry) => {
+                    let ur: UpstreamResponse = build_cached_http_response(entry, client_enc, inm, head_only, req_id_hdr, request_id, "MISS")
+                    let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                    apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+                    resp
+                },
+                .None => finalize_proxied_response(up_resp, method, client_enc, req_id_hdr, request_id, auth_outcome, route, rl_remaining),
+            }
+        },
+        Result.Err(err_resp) => {
+            if err_resp.status >= 500u16 {
+                if stale_fallback is .Some(stale) {
+                    let now_ns: u64 = monotonic_ns()
+                    std.sync.Shared.with<RouteEdgeCache, ()>(ec_shared, |ec: RouteEdgeCache| {
+                        sharded_inc(ec.stale_hits, stripe)
+                        edge_cache_put(ec, cache_key.clone(), stale.clone(), now_ns)
+                    })
+                    let ur: UpstreamResponse = build_cached_http_response(stale, client_enc, inm, head_only, req_id_hdr, request_id, "STALE-IF-ERROR")
+                    let resp: GatewayResponse = GatewayResponse { status: ur.status, headers: ur.headers, body: ur.body }
+                    apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+                    return resp
+                }
+            }
+            err_resp
+        },
+    }
+}
+
+priv fn finalize_proxied_response(
+    up_resp: UpstreamResponse,
+    method: str,
+    client_enc: ClientEncoding,
+    req_id_hdr: str,
+    request_id: str,
+    auth_outcome: Option<AuthOutcome>,
+    route: CompiledRoute,
+    rl_remaining: Option<u32>,
+) -> GatewayResponse {
+    let hdrs: Vec<HeaderPair> = up_resp.headers.clone()
+    strip_hop_by_hop(mut hdrs)
+    strip_internal_oxide_headers(mut hdrs)
+
+    let body: Vec<u8> = up_resp.body.clone()
+    let is_head: bool = eq_ci(method, "HEAD")
+    let ct: str = headers_get(hdrs.clone(), HDR_CONTENT_TYPE) ?? ""
+    let is_sse: bool = starts_with_ci(ct.clone(), "text/event-stream")
+    let can_compress: bool = route.compress
+        && !is_head
+        && !is_sse
+        && up_resp.status != 204u16
+        && up_resp.status != 304u16
+        && up_resp.status >= 200u16
+        && !headers_contains(hdrs.clone(), HDR_CONTENT_ENCODING)
+        && client_enc != ClientEncoding.Identity
+        && body.len() >= COMPRESS_MIN_BYTES
+        && is_compressible_content_type(ct)
+
+    if can_compress {
+        if compress_buffered_body(body.view_of(), client_enc) is .Some((comp, enc_name)) {
+            body = move comp
+            headers_set(mut hdrs, HDR_CONTENT_ENCODING, enc_name)
+            headers_remove(mut hdrs, HDR_ETAG)
+            if !headers_contains(hdrs.clone(), HDR_VARY) {
+                headers_set(mut hdrs, HDR_VARY, "Accept-Encoding")
+            }
+        }
+    }
+
+    if !is_head && up_resp.status != 204u16 && up_resp.status != 304u16 {
+        headers_set(mut hdrs, HDR_CONTENT_LENGTH, "${body.len()}")
+    }
+    headers_set(mut hdrs, req_id_hdr, request_id)
+
+    let resp: GatewayResponse = GatewayResponse {
+        status: up_resp.status,
+        headers: hdrs,
+        body: if is_head { Vec.new() } else { move body },
+    }
+    apply_post_headers(mut resp, auth_outcome, route, rl_remaining)
+    resp
+}
+
+priv struct HedgeResult {
+    pub from_secondary: bool,
+    pub ok: Option<UpstreamResponse>,
+    pub err: Option<UpstreamSendError>,
+    pub elapsed_us: u64,
+}
+
+priv fn dispatch_hedged_upstream(
+    cluster_shared: std.sync.Shared<UpstreamCluster>,
+    counters: GatewayCounters,
+    method: str,
+    target_pq: str,
+    mut out_headers: Vec<HeaderPair>,
+    timeout_ms: u64,
+    hedge_delay_ms: u64,
+    req_id_hdr: str,
+    request_id: str,
+    propagate_deadline: bool,
+    stripe: u64,
+) -> Result<UpstreamResponse, GatewayResponse> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let now_ms: u64 = monotonic_ms()
+    let p1: PickOutcome = std.sync.Shared.with<UpstreamCluster, PickOutcome>(
+        cluster_shared,
+        |cl: UpstreamCluster| -> PickOutcome { cluster_pick_node_with_backpressure(cl, Option.None, now_ms) },
+    )
+    let (p_idx, p_node) = match move p1 {
+        PickOutcome.Selected { idx, node } => (idx, move node),
+        PickOutcome.Overloaded => {
+            let _ = counters.overload_sheds.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            let r: GatewayResponse = json_error_response(503u16, "upstream_overloaded", "Upstream PHP worker pool is currently saturated; retry shortly", req_id_hdr, request_id)
+            headers_set(mut r.headers, HDR_RETRY_AFTER, "1")
+            return Result.Err(r)
+        },
+        PickOutcome.Unavailable => {
+            let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            return Result.Err(json_error_response(503u16, "no_healthy_upstream", "All upstream instances are currently draining or unhealthy", req_id_hdr, request_id))
+        },
+    }
+    defer release_shared_node(move p_node)
+
+    if propagate_deadline {
+        headers_set(mut out_headers, HDR_X_OXIDE_DEADLINE_MS, "${std.num.max<u64>(timeout_ms, 1u64)}")
+    }
+
+    let res_ch: std.sync.Channel<HedgeResult> = std.sync.Channel.new<HedgeResult>(2u64)
+    let res_sink1: std.sync.Sink<HedgeResult> = res_ch.sink()
+    let sec_node_ch: std.sync.Channel<std.sync.Shared<UpstreamNode>> = std.sync.Channel.new<std.sync.Shared<UpstreamNode>>(1u64)
+    let deadline_ns: u64 = monotonic_ns() + timeout_ms * 1_000_000u64
+    let hedge_at_ns: u64 = std.num.min<u64>(monotonic_ns() + hedge_delay_ms * 1_000_000u64, deadline_ns)
+
+    let winner: Option<UpstreamResponse> = Option.None
+    let timed_out: bool = false
+
+    scope {
+        let hedge_tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let t1: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let p_cl: std.sync.Shared<UpstreamCluster> = cluster_shared.share()
+            defer release_shared_cluster(move p_cl)
+            let p_nd: std.sync.Shared<UpstreamNode> = p_node.share()
+            defer release_shared_node(move p_nd)
+            let sk: std.sync.Sink<HedgeResult> = res_sink1.share()
+            defer sk.release()
+            let st_ns: u64 = monotonic_ns()
+            let ureq: UpstreamRequest = UpstreamRequest { method: method.clone(), path_and_query: target_pq.clone(), headers: out_headers.clone(), body: Vec.new() }
+            let rr: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamCluster, Result<UpstreamResponse, UpstreamSendError>>(
+                p_cl,
+                |cl: UpstreamCluster| -> Result<UpstreamResponse, UpstreamSendError> {
+                    std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
+                        p_nd,
+                        |nd: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+                            let _ = nd.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                            sharded_inc(nd.total_requests, stripe)
+                            let r: Result<UpstreamResponse, UpstreamSendError> = try { Result.Ok(cluster_send_request(cl, nd, ureq, timeout_ms)?) }
+                            catch { err => Result.Err(err) }
+                            let _ = nd.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+                            r
+                        },
+                    )
+                },
+            )
+            let el: u64 = (monotonic_ns() - st_ns) / 1000u64
+            let hr: HedgeResult = match rr {
+                Result.Ok(resp) => HedgeResult { from_secondary: false, ok: Option.Some(resp), err: Option.None, elapsed_us: el },
+                Result.Err(e) => HedgeResult { from_secondary: false, ok: Option.None, err: Option.Some(e), elapsed_us: el },
+            }
+            let _ = sk.try_send(hr)
+        }
+
+        // Phase 1: Wait up to hedge_delay_ms for primary
+        let p1_done: Option<HedgeResult> = Option.None
+        while monotonic_ns() < hedge_at_ns {
+            match res_ch.try_recv() {
+                .Ok(hr) => { p1_done = Option.Some(hr); break },
+                .Err(_) => std.time.sleep(std.time.millis(1i64)),
+            }
+        }
+
+        if p1_done is .Some(hr) {
+            if hr.ok is .Some(resp) {
+                if resp.status != 503u16 {
+                    std.sync.Shared.with<UpstreamNode, ()>(p_node, |nd: UpstreamNode| {
+                        if headers_get(resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(ld) { node_apply_inband_load_header(nd, ld) }
+                        node_record_success(nd, hr.elapsed_us)
+                    })
+                    sharded_inc(counters.proxied_requests, stripe)
+                    winner = Option.Some(resp.clone())
+                }
+            }
+        }
+
+        // Phase 2: Primary didn't finish within hedge_delay — fire speculative secondary!
+        let t2_opt: Option<std.tasks.Task<(), std.tasks.NoError>> = Option.None
+        let sec_node_opt: Option<std.sync.Shared<UpstreamNode>> = Option.None
+        if winner is .None {
+            let p2: PickOutcome = std.sync.Shared.with<UpstreamCluster, PickOutcome>(
+                cluster_shared,
+                |cl: UpstreamCluster| -> PickOutcome { cluster_pick_node_with_backpressure(cl, Option.Some(p_idx), monotonic_ms()) },
+            )
+            if move p2 is PickOutcome.Selected { idx: _, node: s_nd } {
+                let _ = counters.hedged_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let rem_ms: u64 = std.num.max<u64>(
+                    if deadline_ns > monotonic_ns() { (deadline_ns - monotonic_ns()) / 1_000_000u64 } else { 1u64 },
+                    1u64,
+                )
+                if sec_node_ch.try_send(s_nd.share()) is .Err(e) {
+                    match move e {
+                        .Full { item } => release_shared_node(move item),
+                        .Closed { item } => release_shared_node(move item),
+                    }
+                }
+                if move sec_node_opt is .Some(old_sn) { release_shared_node(move old_sn) }
+                sec_node_opt = Option.Some(move s_nd)
+                if move t2_opt is .Some(old_t2) { let _ = std.tasks.Task.join_ok(move old_t2) }
+                t2_opt = Option.Some(fork {
+                    let s_cl: std.sync.Shared<UpstreamCluster> = cluster_shared.share()
+                    defer release_shared_cluster(move s_cl)
+                    let sk2: std.sync.Sink<HedgeResult> = res_sink1.share()
+                    defer sk2.release()
+                    if sec_node_ch.try_recv() is .Ok(s_nd_task) {
+                        defer release_shared_node(move s_nd_task)
+                        let st_ns: u64 = monotonic_ns()
+                        let s_h: Vec<HeaderPair> = out_headers.clone()
+                        if propagate_deadline {
+                            headers_set(mut s_h, HDR_X_OXIDE_DEADLINE_MS, "$rem_ms")
+                        }
+                        let ureq: UpstreamRequest = UpstreamRequest { method: method.clone(), path_and_query: target_pq.clone(), headers: s_h, body: Vec.new() }
+                        let rr: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamCluster, Result<UpstreamResponse, UpstreamSendError>>(
+                            s_cl,
+                            |cl: UpstreamCluster| -> Result<UpstreamResponse, UpstreamSendError> {
+                                std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
+                                    s_nd_task,
+                                    |nd: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+                                        let _ = nd.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                        sharded_inc(nd.total_requests, stripe)
+                                        let r: Result<UpstreamResponse, UpstreamSendError> = try { Result.Ok(cluster_send_request(cl, nd, ureq, rem_ms)?) }
+                                        catch { err => Result.Err(err) }
+                                        let _ = nd.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+                                        r
+                                    },
+                                )
+                            },
+                        )
+                        let el: u64 = (monotonic_ns() - st_ns) / 1000u64
+                        let hr: HedgeResult = match rr {
+                            Result.Ok(resp) => HedgeResult { from_secondary: true, ok: Option.Some(resp), err: Option.None, elapsed_us: el },
+                            Result.Err(e) => HedgeResult { from_secondary: true, ok: Option.None, err: Option.Some(e), elapsed_us: el },
+                        }
+                        let _ = sk2.try_send(hr)
+                    }
+                })
+            }
+
+            let pending_needed: u64 = (if p1_done is .Some(_) { 0u64 } else { 1u64 }) + (if t2_opt is .Some(_) { 1u64 } else { 0u64 })
+            let received: u64 = 0u64
+            while received < pending_needed && monotonic_ns() < deadline_ns {
+                match res_ch.try_recv() {
+                    .Ok(hr) => {
+                        received += 1u64
+                        if hr.ok is .Some(resp) {
+                            if resp.status != 503u16 {
+                                if !hr.from_secondary {
+                                    std.sync.Shared.with<UpstreamNode, ()>(p_node, |nd: UpstreamNode| {
+                                        if headers_get(resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(ld) { node_apply_inband_load_header(nd, ld) }
+                                        node_record_success(nd, hr.elapsed_us)
+                                    })
+                                } else if sec_node_opt is .Some(sn) {
+                                    std.sync.Shared.with<UpstreamNode, ()>(sn, |nd: UpstreamNode| {
+                                        if headers_get(resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(ld) { node_apply_inband_load_header(nd, ld) }
+                                        node_record_success(nd, hr.elapsed_us)
+                                    })
+                                }
+                                sharded_inc(counters.proxied_requests, stripe)
+                                winner = Option.Some(resp.clone())
+                                break
+                            }
+                        }
+                    },
+                    .Err(_) => std.time.sleep(std.time.millis(1i64)),
+                }
+            }
+            if winner is .None && monotonic_ns() >= deadline_ns {
+                timed_out = true
+            }
+        }
+
+        hedge_tok.cancel()
+        if move sec_node_opt is .Some(sn) { release_shared_node(move sn) }
+        let _ = std.tasks.Task.join_ok(move t1)
+        if move t2_opt is .Some(t2) { let _ = std.tasks.Task.join_ok(move t2) }
+    }
+    res_sink1.release()
+    res_ch.close_drain(|move _: HedgeResult| { () })
+    sec_node_ch.close_drain(|move n: std.sync.Shared<UpstreamNode>| { release_shared_node(move n) })
+
+    match winner {
+        .Some(resp) => Result.Ok(resp),
+        .None => {
+            if timed_out {
+                let _ = counters.upstream_timeouts.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                Result.Err(json_error_response(504u16, "upstream_timeout", "Upstream service timed out", req_id_hdr, request_id))
+            } else {
+                let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                Result.Err(json_error_response(502u16, "upstream_error", "Upstream service unavailable", req_id_hdr, request_id))
+            }
+        },
+    }
+}
+
+priv fn dispatch_upstream(
+    cluster_shared: std.sync.Shared<UpstreamCluster>,
+    route: CompiledRoute,
+    counters: GatewayCounters,
+    method: str,
+    target_pq: str,
+    mut out_headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+    is_idempotent_empty: bool,
+    req_id_hdr: str,
+    request_id: str,
+    req_started_ns: u64,
+    auth_was_cached: bool,
+    propagate_deadline: bool,
+    stripe: u64,
+) -> Result<UpstreamResponse, GatewayResponse> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let (cl_timeout_ms, cl_retries, cl_nodes) = std.sync.Shared.with<UpstreamCluster, (u64, u64, u64)>(
+        cluster_shared,
+        |cl: UpstreamCluster| -> (u64, u64, u64) {
+            (cl.request_timeout_ms, cl.retries, cluster_node_count(cl))
+        },
+    )
+    let timeout_ms: u64 = route.timeout_ms ?? cl_timeout_ms
+
+    // Speculative request hedging for safe idempotent requests across multi-node clusters
+    if is_idempotent_empty && cl_nodes >= 2u64 {
+        if route.hedge_after_ms is .Some(hd_ms) {
+            if hd_ms > 0u64 {
+                return dispatch_hedged_upstream(
+                    cluster_shared,
+                    counters,
+                    method,
+                    target_pq,
+                    mut out_headers,
+                    timeout_ms,
+                    hd_ms,
+                    req_id_hdr,
+                    request_id,
+                    propagate_deadline,
+                    stripe,
+                )
+            }
+        }
+    }
+
+    let max_attempts: u64 = if is_idempotent_empty {
+        std.num.min<u64>(cl_retries + 1u64, std.num.max<u64>(cl_nodes, 1u64))
+    } else {
+        1u64
+    }
+
+    let excluded_idx: Option<u64> = Option.None
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        if attempt > 0u64 {
+            let _ = counters.retries_performed.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+        let now_ms: u64 = monotonic_ms()
+        let picked: PickOutcome = std.sync.Shared.with<UpstreamCluster, PickOutcome>(
+            cluster_shared,
+            |cl: UpstreamCluster| -> PickOutcome { cluster_pick_node_with_backpressure(cl, excluded_idx, now_ms) },
+        )
+        let (node_idx, node_shared) = match move picked {
+            PickOutcome.Selected { idx, node } => (idx, move node),
+            PickOutcome.Overloaded => {
+                let _ = counters.overload_sheds.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                let r: GatewayResponse = json_error_response(503u16, "upstream_overloaded", "Upstream PHP worker pool is currently saturated; retry shortly", req_id_hdr, request_id)
+                headers_set(mut r.headers, HDR_RETRY_AFTER, "1")
+                return Result.Err(r)
+            },
+            PickOutcome.Unavailable => {
+                let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return Result.Err(json_error_response(503u16, "no_healthy_upstream", "All upstream instances are currently draining or unhealthy", req_id_hdr, request_id))
+            },
+        }
+        defer release_shared_node(move node_shared)
+
+        let started_ns: u64 = if attempt == 0u64 && auth_was_cached { req_started_ns } else { monotonic_ns() }
+        let att_hdrs: Vec<HeaderPair> = out_headers.clone()
+        if propagate_deadline {
+            let elapsed_ms: u64 = (monotonic_ns() - req_started_ns) / 1_000_000u64
+            let rem_ms: u64 = if timeout_ms > elapsed_ms { timeout_ms - elapsed_ms } else { 1u64 }
+            headers_set(mut att_hdrs, HDR_X_OXIDE_DEADLINE_MS, "${std.num.max<u64>(rem_ms, 1u64)}")
+        }
+
+        let ureq: UpstreamRequest = UpstreamRequest {
+            method: method.clone(),
+            path_and_query: target_pq.clone(),
+            headers: att_hdrs,
+            body: body.clone(),
+        }
+
+        let send_res: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamCluster, Result<UpstreamResponse, UpstreamSendError>>(
+            cluster_shared,
+            |cl: UpstreamCluster| -> Result<UpstreamResponse, UpstreamSendError> {
+                std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
+                    node_shared,
+                    |nd: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+                        let _ = nd.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                        sharded_inc(nd.total_requests, stripe)
+                        let r: Result<UpstreamResponse, UpstreamSendError> = try { Result.Ok(cluster_send_request(cl, nd, ureq, timeout_ms)?) }
+                        catch { err => Result.Err(err) }
+                        let _ = nd.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+                        r
+                    },
+                )
+            },
+        )
+
+        match send_res {
+            Result.Ok(up_resp) => {
+                if headers_get(up_resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(ld) {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |nd: UpstreamNode| {
+                        node_apply_inband_load_header(nd, ld.clone())
+                    })
+                }
+                if up_resp.status == 503u16 && attempt + 1u64 < max_attempts {
+                    if headers_contains(up_resp.headers.clone(), HDR_X_OXIDE_DRAINING) {
+                        std.sync.Shared.with<UpstreamNode, ()>(node_shared, |nd: UpstreamNode| {
+                            node_mark_draining(nd)
+                        })
+                    }
+                    excluded_idx = Option.Some(node_idx)
+                    attempt += 1u64
+                    continue
+                }
+                let el_us: u64 = (monotonic_ns() - started_ns) / 1000u64
+                std.sync.Shared.with<UpstreamNode, ()>(node_shared, |nd: UpstreamNode| {
+                    node_record_success(nd, el_us)
+                })
+                sharded_inc(counters.proxied_requests, stripe)
+                return Result.Ok(up_resp)
+            },
+            Result.Err(err) => {
+                let err_ms: u64 = monotonic_ms()
+                std.sync.Shared.with<UpstreamCluster, ()>(cluster_shared, |cl: UpstreamCluster| {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |nd: UpstreamNode| {
+                        node_record_error(nd, cl.circuit_breaker.clone(), err_ms)
+                    })
+                })
+                if err is UpstreamSendError.Timeout {
+                    let _ = counters.upstream_timeouts.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    return Result.Err(json_error_response(504u16, "upstream_timeout", "Upstream service timed out", req_id_hdr, request_id))
+                }
+                excluded_idx = Option.Some(node_idx)
+                attempt += 1u64
+                if attempt < max_attempts { continue }
+                let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return Result.Err(json_error_response(502u16, "upstream_error", "Upstream service unavailable", req_id_hdr, request_id))
+            },
+        }
+    }
+
+    let _ = counters.upstream_errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    Result.Err(json_error_response(502u16, "upstream_exhausted", "All upstream attempts failed", req_id_hdr, request_id))
+}

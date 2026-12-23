@@ -1,0 +1,163 @@
+namespace oxide_gateway
+
+pub struct CliOptions {
+    pub exit_immediately: bool,
+    pub exit_code: u8,
+    pub config_path: str,
+    pub listen_override: Option<str>,
+    pub admin_listen_override: Option<str>,
+    pub threads_override: Option<u64>,
+    pub thread_per_core_override: Option<bool>,
+    pub check_config: bool,
+    pub pgo_train: bool,
+    pub log_format_json: bool,
+}
+
+priv fn cli_help_text() -> str {
+    "Oxide Gateway 0.1.0 — High-performance Blood API Gateway for OxidePHP microservices\n\nUSAGE:\n  oxide-gateway [OPTIONS]\n\nOPTIONS:\n  -c, --config <PATH>            Path to gateway TOML configuration file [env: OXIDE_GATEWAY_CONFIG=/etc/oxide-gateway/gateway.toml]\n      --listen <ADDR:PORT>       Optional override for public HTTP listen address [env: OXIDE_GATEWAY_LISTEN]\n      --admin-listen <ADDR|off>  Optional override for admin HTTP listen address [env: OXIDE_GATEWAY_ADMIN_LISTEN]\n      --threads <N>              Number of worker threads (defaults to cgroup vCPU count) [env: OXIDE_GATEWAY_THREADS]\n      --thread-per-core <BOOL>   Enable/disable shared-nothing Thread-Per-Core mode [env: OXIDE_GATEWAY_THREAD_PER_CORE]\n      --check-config             Validate configuration file and exit without starting the server\n      --log-format <pretty|json> Log format [env: OXIDE_LOG_FORMAT=pretty]\n  -h, --help                     Print help\n  -V, --version                  Print version"
+}
+
+priv fn parse_bool_opt(v: str) -> Option<bool> {
+    let t: str = trim_ascii(v)
+    if t == "1" || eq_ci(t, "true") || eq_ci(t, "yes") {
+        Option.Some(true)
+    } else if t == "0" || eq_ci(t, "false") || eq_ci(t, "no") {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    let n: u64 = arg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arg.byte(i) == 61u8 {
+            let k: str = arg[0u64..i]
+            let v: str = arg[(i + 1u64)..n]
+            return (k.clone(), Option.Some(v.clone()))
+        }
+        i += 1u64
+    }
+    (arg.clone(), Option.None)
+}
+
+pub fn parse_cli() -> CliOptions needs { std.sys.Env, std.sys.Stdio } {
+    let config_path: str = env_or("OXIDE_GATEWAY_CONFIG", "/etc/oxide-gateway/gateway.toml")
+    let listen_override: Option<str> = match std.sys.Env.var("OXIDE_GATEWAY_LISTEN") {
+        .Some(v) => if trim_ascii(v.clone()).len() > 0u64 { Option.Some(trim_ascii(v)) } else { Option.None },
+        .None => Option.None,
+    }
+    let admin_listen_override: Option<str> = match std.sys.Env.var("OXIDE_GATEWAY_ADMIN_LISTEN") {
+        .Some(v) => if trim_ascii(v.clone()).len() > 0u64 { Option.Some(trim_ascii(v)) } else { Option.None },
+        .None => Option.None,
+    }
+    let threads_override: Option<u64> = match std.sys.Env.var("OXIDE_GATEWAY_THREADS") {
+        .Some(v) => parse_u64_simple(v),
+        .None => Option.None,
+    }
+    let thread_per_core_override: Option<bool> = match std.sys.Env.var("OXIDE_GATEWAY_THREAD_PER_CORE") {
+        .Some(v) => parse_bool_opt(v),
+        .None => Option.None,
+    }
+    let check_config: bool = false
+    let pgo_train: bool = false
+    let log_format_raw: str = env_or("OXIDE_LOG_FORMAT", "pretty")
+
+    let exit_immediately: bool = false
+    let exit_code: u8 = 0u8
+
+    let argv: Vec<str> = std.os.args()
+    let ai: u64 = 0u64
+    let argc: u64 = argv.len()
+    while ai < argc {
+        let raw_arg: str = argv[ai].clone()
+        ai += 1u64
+        if raw_arg == "-h" || raw_arg == "--help" {
+            let _ = std.sys.Stdio.write_out("${cli_help_text()}\n") ?? ()
+            exit_immediately = true
+            exit_code = 0u8
+            break
+        }
+        if raw_arg == "-V" || raw_arg == "--version" {
+            let _ = std.sys.Stdio.write_out("oxide-gateway $GATEWAY_VERSION\n") ?? ()
+            exit_immediately = true
+            exit_code = 0u8
+            break
+        }
+        let (flag, eq_val) = split_flag_eq(raw_arg)
+        if flag == "--check-config" {
+            check_config = match eq_val { .Some(v) => parse_bool_opt(v) ?? true, .None => true }
+            continue
+        }
+        if flag == "--pgo-train" {
+            pgo_train = match eq_val { .Some(v) => parse_bool_opt(v) ?? true, .None => true }
+            continue
+        }
+        if flag == "--thread-per-core" {
+            match eq_val {
+                .Some(v) => { thread_per_core_override = parse_bool_opt(v) },
+                .None => {
+                    if ai < argc {
+                        let nv: str = argv[ai].clone()
+                        if parse_bool_opt(nv.clone()) is .Some(b) {
+                            thread_per_core_override = Option.Some(b)
+                            ai += 1u64
+                        } else {
+                            thread_per_core_override = Option.Some(true)
+                        }
+                    } else {
+                        thread_per_core_override = Option.Some(true)
+                    }
+                },
+            }
+            continue
+        }
+
+        let val: str = match eq_val {
+            .Some(v) => v,
+            .None => {
+                if ai < argc {
+                    let nv: str = argv[ai].clone()
+                    ai += 1u64
+                    nv
+                } else {
+                    std.sys.Stdio.eprintln("Missing value for flag $flag")
+                    exit_immediately = true
+                    exit_code = 2u8
+                    break
+                }
+            },
+        }
+
+        if flag == "-c" || flag == "--config" {
+            config_path = val
+        } else if flag == "--listen" {
+            listen_override = Option.Some(val)
+        } else if flag == "--admin-listen" {
+            admin_listen_override = Option.Some(val)
+        } else if flag == "--threads" {
+            threads_override = parse_u64_simple(val)
+        } else if flag == "--log-format" {
+            log_format_raw = val
+        } else {
+            std.sys.Stdio.eprintln("Unknown option: $flag (run with --help)")
+            exit_immediately = true
+            exit_code = 2u8
+            break
+        }
+    }
+
+    CliOptions {
+        exit_immediately,
+        exit_code,
+        config_path,
+        listen_override,
+        admin_listen_override,
+        threads_override,
+        thread_per_core_override,
+        check_config,
+        pgo_train,
+        log_format_json: eq_ci(trim_ascii(log_format_raw), "json"),
+    }
+}

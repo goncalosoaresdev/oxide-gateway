@@ -42,11 +42,9 @@ jobs:
           - arch: amd64
             runner: ubuntu-latest
             platform: linux/amd64
-            target_flags: "-C target-cpu=x86-64-v2"
           - arch: arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
-            target_flags: "-C target-feature=+lse"
     steps:
       - uses: actions/checkout@v7
 
@@ -69,13 +67,11 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             ENABLE_PGO=1
-            CARGO_LTO=fat
-            CARGO_CGU=1
-            CARGO_TARGET_FLAGS=${{ matrix.target_flags }}
+            BLOOD_LTO=full
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=Oxide Gateway — High-performance Rust API Gateway for OxidePHP microservices
+            org.opencontainers.image.description=Oxide Gateway — High-performance Blood API Gateway for OxidePHP microservices
           outputs: type=image,name=${{ needs.prepare.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-${{ matrix.arch }},mode=max,compression=zstd

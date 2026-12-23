@@ -12,9 +12,8 @@
 
 ## Verification
 
-- [ ] `cargo fmt --check` passes
-- [ ] `cargo clippy --all-targets -- -D warnings` passes
-- [ ] Unit & integration tests (`docker build --target test .`) pass
+- [ ] `blood check --all-errors` passes
+- [ ] Unit & E2E integration tests (`docker build --target test .`) pass
 - [ ] Container smoke test (`oxide-gateway --check-config`) passes
 
 ## Checklist

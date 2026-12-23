@@ -1,0 +1,795 @@
+namespace oxide_gateway
+
+pub const GATEWAY_VERSION: str = "0.1.0"
+
+// Standard & OxidePHP contract header names (canonical lowercase)
+pub const HDR_HOST: str = "host"
+pub const HDR_AUTHORIZATION: str = "authorization"
+pub const HDR_COOKIE: str = "cookie"
+pub const HDR_SET_COOKIE: str = "set-cookie"
+pub const HDR_CONTENT_TYPE: str = "content-type"
+pub const HDR_CONTENT_LENGTH: str = "content-length"
+pub const HDR_CONTENT_ENCODING: str = "content-encoding"
+pub const HDR_ACCEPT_ENCODING: str = "accept-encoding"
+pub const HDR_CACHE_CONTROL: str = "cache-control"
+pub const HDR_ETAG: str = "etag"
+pub const HDR_IF_NONE_MATCH: str = "if-none-match"
+pub const HDR_VARY: str = "vary"
+pub const HDR_ORIGIN: str = "origin"
+pub const HDR_RETRY_AFTER: str = "retry-after"
+pub const HDR_CONNECTION: str = "connection"
+pub const HDR_KEEP_ALIVE: str = "keep-alive"
+pub const HDR_PROXY_AUTHENTICATE: str = "proxy-authenticate"
+pub const HDR_PROXY_AUTHORIZATION: str = "proxy-authorization"
+pub const HDR_TE: str = "te"
+pub const HDR_TRAILER: str = "trailer"
+pub const HDR_TRAILERS: str = "trailers"
+pub const HDR_TRANSFER_ENCODING: str = "transfer-encoding"
+pub const HDR_UPGRADE: str = "upgrade"
+pub const HDR_USER_AGENT: str = "user-agent"
+
+pub const HDR_ACCESS_CONTROL_REQUEST_METHOD: str = "access-control-request-method"
+pub const HDR_ACCESS_CONTROL_REQUEST_HEADERS: str = "access-control-request-headers"
+pub const HDR_ACCESS_CONTROL_ALLOW_ORIGIN: str = "access-control-allow-origin"
+pub const HDR_ACCESS_CONTROL_ALLOW_METHODS: str = "access-control-allow-methods"
+pub const HDR_ACCESS_CONTROL_ALLOW_HEADERS: str = "access-control-allow-headers"
+pub const HDR_ACCESS_CONTROL_ALLOW_CREDENTIALS: str = "access-control-allow-credentials"
+pub const HDR_ACCESS_CONTROL_EXPOSE_HEADERS: str = "access-control-expose-headers"
+pub const HDR_ACCESS_CONTROL_MAX_AGE: str = "access-control-max-age"
+
+pub const HDR_X_REAL_IP: str = "x-real-ip"
+pub const HDR_X_FORWARDED_FOR: str = "x-forwarded-for"
+pub const HDR_X_FORWARDED_PROTO: str = "x-forwarded-proto"
+pub const HDR_X_RATELIMIT_REMAINING: str = "x-ratelimit-remaining"
+pub const HDR_X_GATEWAY_CACHE: str = "x-gateway-cache"
+pub const HDR_X_AUTH_CACHE: str = "x-auth-cache"
+pub const HDR_X_POWERED_BY: str = "x-powered-by"
+pub const HDR_X_OXIDE_DRAINING: str = "x-oxide-draining"
+pub const HDR_X_OXIDE_LOAD: str = "x-oxide-load"
+pub const HDR_X_OXIDE_DEADLINE_MS: str = "x-oxide-deadline-ms"
+pub const HDR_X_OXIDE_CACHE_TAGS: str = "x-oxide-cache-tags"
+pub const HDR_X_OXIDE_PURGE_TAGS: str = "x-oxide-purge-tags"
+
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// 8-way cache-line-padded sharded atomic counter to eliminate cross-core false sharing.
+pub struct ShardedCounter {
+    pub s0: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s1: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s2: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s3: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s4: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s5: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s6: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub s7: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+pub fn new_sharded_counter() -> ShardedCounter {
+    ShardedCounter {
+        s0: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s1: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s2: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s3: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s4: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s5: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s6: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        s7: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+    }
+}
+
+@inline
+pub fn sharded_inc(c: ShardedCounter, stripe: u64) {
+    let slot: u64 = stripe & 7u64
+    if slot == 0u64 { let _ = c.s0.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 1u64 { let _ = c.s1.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 2u64 { let _ = c.s2.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 3u64 { let _ = c.s3.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 4u64 { let _ = c.s4.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 5u64 { let _ = c.s5.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if slot == 6u64 { let _ = c.s6.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else { let _ = c.s7.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+}
+
+@overflow(wrap)
+@inline
+pub fn sharded_load(c: ShardedCounter) -> u64 {
+    c.s0.value.load(std.sync.Ordering.Relaxed)
+        + c.s1.value.load(std.sync.Ordering.Relaxed)
+        + c.s2.value.load(std.sync.Ordering.Relaxed)
+        + c.s3.value.load(std.sync.Ordering.Relaxed)
+        + c.s4.value.load(std.sync.Ordering.Relaxed)
+        + c.s5.value.load(std.sync.Ordering.Relaxed)
+        + c.s6.value.load(std.sync.Ordering.Relaxed)
+        + c.s7.value.load(std.sync.Ordering.Relaxed)
+}
+
+@inline
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let sub: str = s[start..end]
+    sub.clone()
+}
+
+pub fn trim_end_slashes(s: str) -> str {
+    let n: u64 = s.len()
+    let end: u64 = n
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let sub: str = s[0u64..end]
+    sub.clone()
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn to_ascii_upper(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@inline
+pub fn eq_ci(a: str, b: str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if s.len() < plen { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    let plen: u64 = prefix.len()
+    if s.len() < plen { return Option.None }
+    let i: u64 = 0u64
+    while i < plen {
+        if s.byte(i) != prefix.byte(i) { return Option.None }
+        i += 1u64
+    }
+    let sub: str = s[plen..s.len()]
+    Option.Some(sub.clone())
+}
+
+pub fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    if !starts_with_ci(s, prefix) { return Option.None }
+    let sub: str = s[prefix.len()..s.len()]
+    Option.Some(sub.clone())
+}
+
+pub fn contains_str(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let i: u64 = 0u64
+    let limit: u64 = hlen - nlen
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn find_str_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return Option.Some(from) }
+    if from + nlen > hlen { return Option.None }
+    let i: u64 = from
+    let limit: u64 = hlen - nlen
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = from
+    while i < n {
+        if s.byte(i) == b { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn split_byte(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == delim {
+            let sub: str = s[start..i]
+            out.push(sub.clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = raw.len()
+    if n == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && raw.byte(i) != 44u8 {
+            i += 1u64
+        }
+        let end: u64 = i
+        if i < n { i += 1u64 }
+        let seg: str = raw[start..end]
+        let part: str = trim_ascii(seg.clone())
+        if part.len() > 0u64 {
+            out.push(part)
+        }
+    }
+    out
+}
+
+pub fn join_strs(items: Vec<str>, sep: str) -> str {
+    if items.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(items[i].clone())
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_u64_slice(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > s.len() { return Option.None }
+    let acc: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return Option.None }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > 1_844_674_407_370_955_161u64 { return Option.None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+pub fn parse_u64_simple(s: str) -> Option<u64> {
+    let t: str = trim_ascii(s)
+    parse_u64_slice(t, 0u64, t.len())
+}
+
+pub fn parse_i64_simple(s: str) -> Option<i64> {
+    let t: str = trim_ascii(s)
+    if t.len() == 0u64 { return Option.None }
+    if t.byte(0u64) == 45u8 {
+        let .Some(mag) = parse_u64_slice(t, 1u64, t.len()) else { return Option.None }
+        Option.Some(0i64 - mag.to_i64())
+    } else {
+        let .Some(mag) = parse_u64_slice(t, 0u64, t.len()) else { return Option.None }
+        Option.Some(mag.to_i64())
+    }
+}
+
+pub fn parse_f64_simple(s: str) -> Option<f64> {
+    let t: str = trim_ascii(s)
+    if t.len() == 0u64 { return Option.None }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+    } else if t.byte(0u64) == 43u8 {
+        start = 1u64
+    }
+    if start >= t.len() { return Option.None }
+    let dot: u64 = t.len()
+    let i: u64 = start
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c == 46u8 {
+            if dot < t.len() { return Option.None }
+            dot = i
+        } else if c < 48u8 || c > 57u8 {
+            return Option.None
+        }
+        i += 1u64
+    }
+    let whole: f64 = 0.0
+    if dot > start {
+        let .Some(w) = parse_u64_slice(t, start, dot) else { return Option.None }
+        whole = w.to_f64()
+    }
+    let frac: f64 = 0.0
+    if dot + 1u64 < t.len() {
+        let scale: f64 = 0.1
+        let j: u64 = dot + 1u64
+        while j < t.len() {
+            let d: f64 = (t.byte(j) - 48u8).to_u64().to_f64()
+            frac = frac + d * scale
+            scale = scale * 0.1
+            j += 1u64
+        }
+    } else if dot == start {
+        return Option.None
+    }
+    let v: f64 = whole + frac
+    Option.Some(if neg { 0.0 - v } else { v })
+}
+
+pub fn format_fixed_1(x10: u64) -> str {
+    let whole: u64 = x10 / 10u64
+    let frac: u64 = x10 % 10u64
+    "$whole.$frac"
+}
+
+pub fn format_fixed_3(x1000: u64) -> str {
+    let whole: u64 = x1000 / 1000u64
+    let frac: u64 = x1000 % 1000u64
+    let d1: u64 = frac / 100u64
+    let d2: u64 = (frac / 10u64) % 10u64
+    let d3: u64 = frac % 10u64
+    "$whole.$d1$d2$d3"
+}
+
+pub fn format_fixed_6(x1000000: u64) -> str {
+    let whole: u64 = x1000000 / 1_000_000u64
+    let frac: u64 = x1000000 % 1_000_000u64
+    let d1: u64 = frac / 100_000u64
+    let d2: u64 = (frac / 10_000u64) % 10u64
+    let d3: u64 = (frac / 1_000u64) % 10u64
+    let d4: u64 = (frac / 100u64) % 10u64
+    let d5: u64 = (frac / 10u64) % 10u64
+    let d6: u64 = frac % 10u64
+    "$whole.$d1$d2$d3$d4$d5$d6"
+}
+
+pub fn hex_encode_lower(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn hex_decode_32(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 { return Option.None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let .Some(hi) = std.enc.hex_nibble(s.byte(i * 2u64)) else { return Option.None }
+        let .Some(lo) = std.enc.hex_nibble(s.byte(i * 2u64 + 1u64)) else { return Option.None }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+pub fn json_escape(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if !http.is_tchar(name.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_header_value(val: str) -> bool {
+    let n: u64 = val.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn headers_get(headers: Vec<HeaderPair>, name_lower: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if eq_ci(headers[i].name, name_lower) {
+            return Option.Some(headers[i].value.clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn headers_get_last(headers: Vec<HeaderPair>, name_lower: str) -> Option<str> {
+    let i: u64 = headers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if eq_ci(headers[i].name, name_lower) {
+            return Option.Some(headers[i].value.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn headers_contains(headers: Vec<HeaderPair>, name_lower: str) -> bool {
+    headers_get(headers, name_lower) is .Some(_)
+}
+
+pub fn headers_set(mut headers: Vec<HeaderPair>, name: str, value: str) {
+    let lower: str = to_ascii_lower(name)
+    let found: bool = false
+    let i: u64 = 0u64
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(headers.len() + 1u64)
+    while i < headers.len() {
+        if eq_ci(headers[i].name, lower) {
+            if !found {
+                out.push(HeaderPair { name: lower.clone(), value: value.clone() })
+                found = true
+            }
+        } else {
+            out.push(HeaderPair { name: headers[i].name.clone(), value: headers[i].value.clone() })
+        }
+        i += 1u64
+    }
+    if !found {
+        out.push(HeaderPair { name: lower, value: value.clone() })
+    }
+    headers = move out
+}
+
+pub fn headers_append(mut headers: Vec<HeaderPair>, name: str, value: str) {
+    headers.push(HeaderPair { name: to_ascii_lower(name), value: value.clone() })
+}
+
+pub fn headers_remove(mut headers: Vec<HeaderPair>, name_lower: str) {
+    let has_any: bool = false
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if eq_ci(headers[i].name, name_lower) {
+            has_any = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_any { return }
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(headers.len())
+    let j: u64 = 0u64
+    while j < headers.len() {
+        if !eq_ci(headers[j].name, name_lower) {
+            out.push(HeaderPair { name: headers[j].name.clone(), value: headers[j].value.clone() })
+        }
+        j += 1u64
+    }
+    headers = move out
+}
+
+pub fn strip_hop_by_hop(mut headers: Vec<HeaderPair>) {
+    let extra: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if eq_ci(headers[i].name, HDR_CONNECTION) {
+            let parts: Vec<str> = split_csv(headers[i].value.clone())
+            let j: u64 = 0u64
+            while j < parts.len() {
+                let p: str = to_ascii_lower(parts[j].clone())
+                if p.len() > 0u64 && p != "keep-alive" && p != "close" {
+                    extra.push(p)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(headers.len())
+    let k: u64 = 0u64
+    while k < headers.len() {
+        let nm: str = headers[k].name.clone()
+        let drop: bool = eq_ci(nm, HDR_CONNECTION)
+            || eq_ci(nm, HDR_KEEP_ALIVE)
+            || eq_ci(nm, HDR_PROXY_AUTHENTICATE)
+            || eq_ci(nm, HDR_PROXY_AUTHORIZATION)
+            || eq_ci(nm, HDR_TE)
+            || eq_ci(nm, HDR_TRAILER)
+            || eq_ci(nm, HDR_TRAILERS)
+            || eq_ci(nm, HDR_TRANSFER_ENCODING)
+            || eq_ci(nm, HDR_UPGRADE)
+        if !drop && extra.len() > 0u64 {
+            let ei: u64 = 0u64
+            while ei < extra.len() {
+                if eq_ci(nm, extra[ei]) {
+                    drop = true
+                    break
+                }
+                ei += 1u64
+            }
+        }
+        if !drop {
+            out.push(HeaderPair { name: nm, value: headers[k].value.clone() })
+        }
+        k += 1u64
+    }
+    headers = move out
+}
+
+pub fn strip_internal_oxide_headers(mut headers: Vec<HeaderPair>) {
+    let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(headers.len())
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let nm: str = headers[i].name.clone()
+        let drop: bool = eq_ci(nm, HDR_X_OXIDE_LOAD)
+            || eq_ci(nm, HDR_X_OXIDE_DRAINING)
+            || eq_ci(nm, HDR_X_OXIDE_CACHE_TAGS)
+            || eq_ci(nm, HDR_X_OXIDE_PURGE_TAGS)
+        if !drop {
+            out.push(HeaderPair { name: nm, value: headers[i].value.clone() })
+        }
+        i += 1u64
+    }
+    headers = move out
+}
+
+/// Fast 128-bit hex `X-Request-Id` generator using SplitMix64 mixing on (boot_seed, monotonic seq).
+@overflow(wrap)
+pub fn fast_request_id(boot_seed: u64, seq: u64) -> str {
+    let a: u64 = std.hash.mix64(boot_seed ^ seq)
+    let b: u64 = std.hash.mix64(boot_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ (seq + 1u64))
+    let buf: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        buf[i] = ((a >> (i * 8u64)) & 0xFFu64).to_u8()
+        buf[8u64 + i] = ((b >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    hex_encode_lower(buf[0u64..16u64])
+}
+
+pub fn resolve_request_id(headers: Vec<HeaderPair>, header_name_lower: str, boot_seed: u64, seq: u64) -> str {
+    if headers_get(headers, header_name_lower) is .Some(raw) {
+        let t: str = trim_ascii(raw)
+        if t.len() > 0u64 && t.len() <= 128u64 {
+            let valid: bool = true
+            let i: u64 = 0u64
+            while i < t.len() {
+                let b: u8 = t.byte(i)
+                if b < 0x20u8 || b == 0x7Fu8 {
+                    valid = false
+                    break
+                }
+                i += 1u64
+            }
+            if valid { return t }
+        }
+    }
+    fast_request_id(boot_seed, seq)
+}
+
+pub fn unix_now_secs() -> u64 needs { std.sys.Clock } {
+    let w: i64 = std.time.wall_ns()
+    if w <= 0i64 { return 0u64 }
+    (w / 1_000_000_000i64).to_u64()
+}
+
+pub fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    let parts: Vec<u32> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 46u8 {
+            if i == start { return Option.None }
+            let .Some(v) = parse_u64_slice(s, start, i) else { return Option.None }
+            if v > 255u64 { return Option.None }
+            parts.push(v.to_u32())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() != 4u64 { return Option.None }
+    Option.Some((parts[0u64] << 24u32) | (parts[1u64] << 16u32) | (parts[2u64] << 8u32) | parts[3u64])
+}
+
+pub fn format_ipv4_u32(addr: u32) -> str {
+    let a: u32 = (addr >> 24u32) & 255u32
+    let b: u32 = (addr >> 16u32) & 255u32
+    let c: u32 = (addr >> 8u32) & 255u32
+    let d: u32 = addr & 255u32
+    "$a.$b.$c.$d"
+}
+
+pub fn parse_socket_addr_v4(spec: str) -> Option<(u32, u16)> {
+    let t: str = trim_ascii(spec)
+    let n: u64 = t.len()
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if t.byte(i) == 58u8 { colon = i }
+        i += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n { return Option.None }
+    let host_s: str = t[0u64..colon]
+    let .Some(port_u64) = parse_u64_slice(t, colon + 1u64, n) else { return Option.None }
+    if port_u64 > 65535u64 { return Option.None }
+    let addr: u32 = if host_s == "0.0.0.0" || host_s == "*" {
+        http.ANY_ADDR
+    } else if host_s == "127.0.0.1" || host_s == "localhost" {
+        http.LOOPBACK
+    } else {
+        let .Some(ip) = parse_ipv4(host_s.clone()) else { return Option.None }
+        ip
+    }
+    Option.Some((addr, port_u64.to_u16()))
+}
+
+pub fn parse_cgroup_v2_cpus(content: str) -> Option<u64> {
+    let trimmed: str = trim_ascii(content)
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    while i < n && trimmed.byte(i) != 32u8 && trimmed.byte(i) != 9u8 {
+        i += 1u64
+    }
+    if i == 0u64 || i >= n { return Option.None }
+    let q_s: str = trimmed[0u64..i]
+    if q_s == "max" { return Option.None }
+    while i < n && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= n { return Option.None }
+    let .Some(quota) = parse_u64_slice(trimmed, 0u64, q_s.len()) else { return Option.None }
+    let .Some(period) = parse_u64_slice(trimmed, i, n) else { return Option.None }
+    if quota == 0u64 || period == 0u64 { return Option.None }
+    Option.Some((quota + period - 1u64) / period)
+}
+
+pub fn detect_container_cpus() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let host_cpus: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
+    let v2: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? ""
+    if v2.len() > 0u64 {
+        if parse_cgroup_v2_cpus(v2) is .Some(c) {
+            return std.num.min<u64>(std.num.max<u64>(c, 1u64), host_cpus)
+        }
+    }
+    let q_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") ?? ""
+    let p_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us") ?? ""
+    if q_str.len() > 0u64 && p_str.len() > 0u64 {
+        if parse_u64_simple(q_str) is .Some(quota) {
+            if parse_u64_simple(p_str) is .Some(period) {
+                if quota > 0u64 && period > 0u64 {
+                    let cpus: u64 = (quota + period - 1u64) / period
+                    return std.num.min<u64>(std.num.max<u64>(cpus, 1u64), host_cpus)
+                }
+            }
+        }
+    }
+    host_cpus
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+pub fn log_info(json_mode: bool, msg: str) needs { std.sys.Stdio } {
+    if json_mode {
+        std.sys.Stdio.eprintln("{\"level\":\"INFO\",\"message\":\"${json_escape(msg)}\"}")
+    } else {
+        std.sys.Stdio.eprintln("[INFO] $msg")
+    }
+}
+
+pub fn log_warn(json_mode: bool, msg: str) needs { std.sys.Stdio } {
+    if json_mode {
+        std.sys.Stdio.eprintln("{\"level\":\"WARN\",\"message\":\"${json_escape(msg)}\"}")
+    } else {
+        std.sys.Stdio.eprintln("[WARN] $msg")
+    }
+}

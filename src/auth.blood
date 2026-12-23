@@ -1,0 +1,1027 @@
+namespace oxide_gateway
+
+pub struct VerifiedAuthContext {
+    pub inject_headers: Vec<HeaderPair>,
+    pub expose_headers: Vec<HeaderPair>,
+    pub ttl_secs: u64,
+    pub expires_at_ns: u64,
+}
+
+pub struct AuthOutcome {
+    pub inject_headers: Vec<HeaderPair>,
+    pub expose_headers: Vec<HeaderPair>,
+    pub remaining_strip_headers: Vec<str>,
+    pub from_gateway_cache: bool,
+}
+
+pub struct AuthDenied {
+    pub status: u16,
+    pub content_type: Option<str>,
+    pub body: Vec<u8>,
+}
+
+pub enum AuthDecision {
+    Allow { outcome: AuthOutcome },
+    Deny { denied: AuthDenied },
+    UpstreamError { message: str },
+}
+
+pub struct AuthPolicyStats {
+    pub name: str,
+    pub total_checks: u64,
+    pub cache_hits: u64,
+    pub coalesced_hits: u64,
+    pub cache_skipped_cache_control: u64,
+    pub jwt_local_hits: u64,
+    pub jwt_rejected: u64,
+    pub redis_hits: u64,
+    pub redis_misses: u64,
+    pub redis_errors: u64,
+    pub pubsub_invalidations: u64,
+    pub upstream_calls: u64,
+    pub denied: u64,
+    pub errors: u64,
+    pub cached_entries: u64,
+}
+
+pub struct CompiledHmac {
+    pub header: str,
+    pub timestamp_header: str,
+    pub secret: Vec<u8>,
+    pub signed_headers: Vec<str>,
+}
+
+pub struct AuthSingleflightState {
+    pub inflight: Map<str, u64>,
+}
+
+pub struct CompiledAuthPolicy {
+    pub name: str,
+    pub upstream_name: Option<str>,
+    pub upstream_idx: Option<u64>,
+    pub path: Option<str>,
+    pub method: str,
+    pub timeout_ms: u64,
+    pub forward_headers: Vec<str>,
+    pub original_uri_header: Option<str>,
+    pub cache_key_headers: Vec<str>,
+    pub cache_ttl_secs: u64,
+    pub respect_cache_control: bool,
+    pub gateway_cache_hit_value: str,
+    pub copy_response_headers: Vec<(str, str)>,
+    pub expose_response_headers: Vec<(str, str)>,
+    pub static_inject_headers: Vec<HeaderPair>,
+    pub strip_request_headers: Vec<str>,
+    pub hmac: Option<CompiledHmac>,
+    pub jwt: Option<CompiledJwtVerifier>,
+    pub redis: Option<std.sync.Shared<CompiledRedisAuth>>,
+    pub passthrough_error_body: bool,
+    pub cache_enabled: bool,
+    pub cache: cache.ShardedCache<str, VerifiedAuthContext>,
+    pub sf: std.sync.Shared<std.sync.Mutex<AuthSingleflightState>>,
+    pub total_checks: ShardedCounter,
+    pub cache_hits: ShardedCounter,
+    pub coalesced_hits: std.sync.Atomic<u64>,
+    pub cache_skipped_cache_control: std.sync.Atomic<u64>,
+    pub warned_cache_control_skip: std.sync.Atomic<bool>,
+    pub jwt_local_hits: std.sync.Atomic<u64>,
+    pub jwt_rejected: std.sync.Atomic<u64>,
+    pub upstream_calls: std.sync.Atomic<u64>,
+    pub denied: std.sync.Atomic<u64>,
+    pub errors: std.sync.Atomic<u64>,
+}
+
+priv fn push_unique_lower(mut list: Vec<str>, name: str) {
+    let low: str = to_ascii_lower(trim_ascii(name))
+    if low.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == low { return }
+        i += 1u64
+    }
+    list.push(low)
+}
+
+pub fn compile_auth_policy(
+    cfg: AuthPolicyConfig,
+    upstream_names: Vec<str>,
+) -> CompiledAuthPolicy needs { std.sys.Fs } fails { ConfigError } {
+    let upstream_idx: Option<u64> = match cfg.upstream.clone() {
+        .Some(un) => {
+            let found: Option<u64> = Option.None
+            let i: u64 = 0u64
+            while i < upstream_names.len() {
+                if upstream_names[i] == un { found = Option.Some(i); break }
+                i += 1u64
+            }
+            let .Some(fi) = found else {
+                fail ConfigError { message: "Auth policy '${cfg.name}' references unknown upstream '$un'" }
+            }
+            Option.Some(fi)
+        },
+        .None => Option.None,
+    }
+
+    let forward_headers: Vec<str> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < cfg.forward_headers.len() {
+        forward_headers.push(to_ascii_lower(cfg.forward_headers[fi].clone()))
+        fi += 1u64
+    }
+
+    let original_uri_header: Option<str> = match cfg.original_uri_header.clone() {
+        .Some(h) => Option.Some(to_ascii_lower(h)),
+        .None => Option.None,
+    }
+
+    let cache_key_headers: Vec<str> = Vec.new()
+    if cfg.cache_key_headers.len() > 0u64 {
+        let ki: u64 = 0u64
+        while ki < cfg.cache_key_headers.len() {
+            cache_key_headers.push(to_ascii_lower(cfg.cache_key_headers[ki].clone()))
+            ki += 1u64
+        }
+    } else if forward_headers.len() > 0u64 {
+        cache_key_headers = forward_headers.clone()
+    } else if cfg.jwt is .Some(jc) {
+        cache_key_headers.push(to_ascii_lower(jc.header))
+    } else if cfg.redis is .Some(rc) {
+        cache_key_headers.push(to_ascii_lower(rc.token_header))
+    }
+
+    let copy_response_headers: Vec<(str, str)> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < cfg.copy_response_headers.len() {
+        let (s, d) = cfg.copy_response_headers[ci].clone()
+        copy_response_headers.push((to_ascii_lower(s), to_ascii_lower(d)))
+        ci += 1u64
+    }
+
+    let expose_response_headers: Vec<(str, str)> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < cfg.expose_response_headers.len() {
+        let (s, d) = cfg.expose_response_headers[ei].clone()
+        expose_response_headers.push((to_ascii_lower(s), to_ascii_lower(d)))
+        ei += 1u64
+    }
+
+    let static_inject_headers: Vec<HeaderPair> = Vec.new()
+    let si: u64 = 0u64
+    while si < cfg.static_inject_headers.len() {
+        let (k, v) = cfg.static_inject_headers[si].clone()
+        static_inject_headers.push(HeaderPair { name: to_ascii_lower(k), value: v })
+        si += 1u64
+    }
+
+    let hmac: Option<CompiledHmac> = match cfg.hmac_signature.clone() {
+        .Some(hm) => {
+            if hm.secret.len() == 0u64 {
+                fail ConfigError { message: "HMAC secret cannot be empty" }
+            }
+            let sh: Vec<str> = Vec.new()
+            let hi: u64 = 0u64
+            while hi < hm.signed_headers.len() {
+                sh.push(to_ascii_lower(hm.signed_headers[hi].clone()))
+                hi += 1u64
+            }
+            Option.Some(CompiledHmac {
+                header: to_ascii_lower(hm.header),
+                timestamp_header: to_ascii_lower(hm.timestamp_header),
+                secret: std.bytes.of_str(hm.secret),
+                signed_headers: sh,
+            })
+        },
+        .None => Option.None,
+    }
+
+    // Automatic anti-spoofing strip list
+    let strip_request_headers: Vec<str> = Vec.new()
+    let sti: u64 = 0u64
+    while sti < cfg.strip_request_headers.len() {
+        push_unique_lower(mut strip_request_headers, cfg.strip_request_headers[sti].clone())
+        sti += 1u64
+    }
+    let ci2: u64 = 0u64
+    while ci2 < copy_response_headers.len() {
+        let (_, dst) = copy_response_headers[ci2].clone()
+        push_unique_lower(mut strip_request_headers, dst)
+        ci2 += 1u64
+    }
+    let si2: u64 = 0u64
+    while si2 < static_inject_headers.len() {
+        push_unique_lower(mut strip_request_headers, static_inject_headers[si2].name.clone())
+        si2 += 1u64
+    }
+    if cfg.jwt is .Some(jc) {
+        let ji: u64 = 0u64
+        while ji < jc.claim_headers.len() {
+            let (_, dst) = jc.claim_headers[ji].clone()
+            push_unique_lower(mut strip_request_headers, dst)
+            ji += 1u64
+        }
+    }
+    if cfg.redis is .Some(rc) {
+        let ri: u64 = 0u64
+        while ri < rc.json_headers.len() {
+            let (_, dst) = rc.json_headers[ri].clone()
+            push_unique_lower(mut strip_request_headers, dst)
+            ri += 1u64
+        }
+    }
+    if hmac is .Some(hm) {
+        push_unique_lower(mut strip_request_headers, hm.header.clone())
+        push_unique_lower(mut strip_request_headers, hm.timestamp_header.clone())
+    }
+
+    let cache_enabled: bool = cfg.cache_ttl_secs > 0u64 && cache_key_headers.len() > 0u64
+    let max_cap: u64 = std.num.max<u64>(cfg.cache_max_entries, 100u64)
+    let ccfg: cache.Config = cache.Config {
+        max_entries: if cache_enabled { max_cap } else { 16u64 },
+        ttl_ns: std.num.max<u64>(cfg.cache_ttl_secs, 1u64) * 1_000_000_000u64,
+        policy: cache.Policy.TinyLfu,
+    }
+    let store: cache.ShardedCache<str, VerifiedAuthContext> = try {
+        cache.ShardedCache.new<str, VerifiedAuthContext>(ccfg, 16u64)?
+    } catch {
+        _ => fail ConfigError { message: "Failed to initialize auth ShardedCache" },
+    }
+
+    let redis_auth: Option<std.sync.Shared<CompiledRedisAuth>> = match cfg.redis.clone() {
+        .Some(rc) => try {
+            Option.Some(std.sync.Shared.new(compile_redis_auth(rc)?))
+        } catch {
+            err => {
+                store.close()
+                fail err
+            },
+        },
+        .None => Option.None,
+    }
+
+    let jwt: Option<CompiledJwtVerifier> = match cfg.jwt.clone() {
+        .Some(jc) => try {
+            Option.Some(compile_jwt_verifier(jc)?)
+        } catch {
+            err => {
+                store.close()
+                if move redis_auth is .Some(rs) { rs.release() }
+                fail err
+            },
+        },
+        .None => Option.None,
+    }
+
+    CompiledAuthPolicy {
+        name: cfg.name.clone(),
+        upstream_name: cfg.upstream.clone(),
+        upstream_idx,
+        path: cfg.path.clone(),
+        method: to_ascii_upper(cfg.method.clone()),
+        timeout_ms: std.num.max<u64>(cfg.timeout_ms, 50u64),
+        forward_headers,
+        original_uri_header,
+        cache_key_headers,
+        cache_ttl_secs: cfg.cache_ttl_secs,
+        respect_cache_control: cfg.respect_cache_control,
+        gateway_cache_hit_value: cfg.gateway_cache_hit_value.clone(),
+        copy_response_headers,
+        expose_response_headers,
+        static_inject_headers,
+        strip_request_headers,
+        hmac,
+        jwt,
+        redis: redis_auth,
+        passthrough_error_body: cfg.passthrough_error_body,
+        cache_enabled,
+        cache: move store,
+        sf: std.sync.Shared.new_mutex<AuthSingleflightState>(AuthSingleflightState {
+            inflight: Map.new<str, u64>(),
+        }),
+        total_checks: new_sharded_counter(),
+        cache_hits: new_sharded_counter(),
+        coalesced_hits: std.sync.Atomic.new<u64>(0u64),
+        cache_skipped_cache_control: std.sync.Atomic.new<u64>(0u64),
+        warned_cache_control_skip: std.sync.Atomic.new<bool>(false),
+        jwt_local_hits: std.sync.Atomic.new<u64>(0u64),
+        jwt_rejected: std.sync.Atomic.new<u64>(0u64),
+        upstream_calls: std.sync.Atomic.new<u64>(0u64),
+        denied: std.sync.Atomic.new<u64>(0u64),
+        errors: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn release_auth_policy(move p: CompiledAuthPolicy) {
+    let CompiledAuthPolicy { cache, sf, redis, jwt, .. } = move p
+    cache.close()
+    std.sync.Shared.release_mutex<AuthSingleflightState>(move sf)
+    if move redis is .Some(rs) { rs.release() }
+    if move jwt is .Some(jv) {
+        let CompiledJwtVerifier { key_source, .. } = move jv
+        if move key_source is JwtKeySource.Jwks { cache: jc } {
+            let JwksCache { state, .. } = move jc
+            std.sync.Shared.release_mutex<JwksState>(move state)
+        }
+    }
+}
+
+pub fn auth_policy_purge_cache(policy: CompiledAuthPolicy) {
+    if policy.cache_enabled {
+        policy.cache.clear()
+    }
+}
+
+pub fn auth_policy_invalidate_key_hex(policy: CompiledAuthPolicy, key_hex: str) {
+    if !policy.cache_enabled { return }
+    let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key_hex.clone())
+    std.sync.Mutex.with<cache.Cache<str, VerifiedAuthContext>, ()>(
+        shard,
+        |mut c: cache.Cache<str, VerifiedAuthContext>| {
+            let _ = c.remove(key_hex)
+        },
+    )
+}
+
+pub fn auth_policy_stats(policy: CompiledAuthPolicy) -> AuthPolicyStats {
+    let rh: u64 = 0u64
+    let rm: u64 = 0u64
+    let re: u64 = 0u64
+    let pi: u64 = 0u64
+    if policy.redis is .Some(rs) {
+        let (h, m, e, iv) = std.sync.Shared.with<CompiledRedisAuth, (u64, u64, u64, u64)>(
+            rs,
+            |r: CompiledRedisAuth| -> (u64, u64, u64, u64) {
+                (
+                    r.hits.load(std.sync.Ordering.Relaxed),
+                    r.misses.load(std.sync.Ordering.Relaxed),
+                    r.errors.load(std.sync.Ordering.Relaxed),
+                    r.invalidations.load(std.sync.Ordering.Relaxed),
+                )
+            },
+        )
+        rh = h; rm = m; re = e; pi = iv
+    }
+    AuthPolicyStats {
+        name: policy.name.clone(),
+        total_checks: sharded_load(policy.total_checks),
+        cache_hits: sharded_load(policy.cache_hits),
+        coalesced_hits: policy.coalesced_hits.load(std.sync.Ordering.Relaxed),
+        cache_skipped_cache_control: policy.cache_skipped_cache_control.load(std.sync.Ordering.Relaxed),
+        jwt_local_hits: policy.jwt_local_hits.load(std.sync.Ordering.Relaxed),
+        jwt_rejected: policy.jwt_rejected.load(std.sync.Ordering.Relaxed),
+        redis_hits: rh,
+        redis_misses: rm,
+        redis_errors: re,
+        pubsub_invalidations: pi,
+        upstream_calls: policy.upstream_calls.load(std.sync.Ordering.Relaxed),
+        denied: policy.denied.load(std.sync.Ordering.Relaxed),
+        errors: policy.errors.load(std.sync.Ordering.Relaxed),
+        cached_entries: if policy.cache_enabled { policy.cache.len() } else { 0u64 },
+    }
+}
+
+/// Computes a 64-char lowercase hex BLAKE3 digest of policy name + normalized cache key headers.
+pub fn auth_compute_cache_key_hex(policy: CompiledAuthPolicy, req_headers: Vec<HeaderPair>) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str(policy.name.clone())
+    buf.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < policy.cache_key_headers.len() {
+        let hn: str = policy.cache_key_headers[i].clone()
+        buf.push_str(hn.clone())
+        buf.push_byte(58u8)
+        if headers_get(req_headers.clone(), hn) is .Some(v) {
+            buf.push_str(v)
+        }
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
+    hex_encode_lower(digest[0u64..32u64])
+}
+
+priv fn auth_cache_get(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> Option<VerifiedAuthContext> {
+    let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key.clone())
+    let got: Option<VerifiedAuthContext> = std.sync.Mutex.with<cache.Cache<str, VerifiedAuthContext>, Option<VerifiedAuthContext>>(
+        shard,
+        |mut c: cache.Cache<str, VerifiedAuthContext>| -> Option<VerifiedAuthContext> {
+            match c.peek_view_at(key, now_ns) {
+                .Some(ev) => Option.Some(ev.to_owned()),
+                .None => Option.None,
+            }
+        },
+    )
+    match got {
+        .Some(ctx) => if now_ns <= ctx.expires_at_ns { Option.Some(ctx) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn auth_cache_put(policy: CompiledAuthPolicy, key: str, ctx: VerifiedAuthContext, now_ns: u64) {
+    let ttl_ns: u64 = ctx.ttl_secs * 1_000_000_000u64
+    let shard: view std.sync.Mutex<cache.Cache<str, VerifiedAuthContext>> = policy.cache.shard_for_str(key.clone())
+    let k: str = key.clone()
+    let v: VerifiedAuthContext = ctx.clone()
+    std.sync.Mutex.with<cache.Cache<str, VerifiedAuthContext>, ()>(
+        shard,
+        |mut c: cache.Cache<str, VerifiedAuthContext>| {
+            let _ = c.put_with_ttl(move k, move v, ttl_ns, now_ns)
+        },
+    )
+}
+
+priv fn auth_sf_try_claim(policy: CompiledAuthPolicy, key: str, now_ns: u64) -> bool {
+    std.sync.Shared.with_mutex<AuthSingleflightState, bool>(
+        policy.sf,
+        |mut st: AuthSingleflightState| -> bool {
+            let ex: u64 = try { st.inflight.get(key.clone())? } catch { NotFound {} => 0u64 }
+            if ex > 0u64 && now_ns < ex + 10_000_000_000u64 {
+                false
+            } else {
+                st.inflight.insert(key.clone(), now_ns)
+                true
+            }
+        },
+    )
+}
+
+priv fn auth_sf_release(policy: CompiledAuthPolicy, key: str) {
+    std.sync.Shared.with_mutex<AuthSingleflightState, ()>(
+        policy.sf,
+        |mut st: AuthSingleflightState| {
+            let _ = st.inflight.remove(key)
+        },
+    )
+}
+
+priv fn auth_sf_is_inflight(policy: CompiledAuthPolicy, key: str) -> bool {
+    std.sync.Shared.with_mutex<AuthSingleflightState, bool>(
+        policy.sf,
+        |mut st: AuthSingleflightState| -> bool {
+            let v: u64 = try { st.inflight.get(key.clone())? } catch { NotFound {} => 0u64 }
+            v > 0u64
+        },
+    )
+}
+
+priv fn append_static_and_hmac(
+    policy: CompiledAuthPolicy,
+    mut inject: Vec<HeaderPair>,
+) needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < policy.static_inject_headers.len() {
+        inject.push(policy.static_inject_headers[i].clone())
+        i += 1u64
+    }
+    if policy.hmac is .Some(hm) {
+        let ts: u64 = unix_now_secs()
+        let ts_s: str = "$ts"
+        let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        msg.push_str(ts_s.clone())
+        let si: u64 = 0u64
+        while si < hm.signed_headers.len() {
+            let hname: str = hm.signed_headers[si].clone()
+            msg.push_str("\n")
+            msg.push_str(hname.clone())
+            msg.push_str(":")
+            if headers_get(inject.clone(), hname) is .Some(val) {
+                msg.push_str(val)
+            }
+            si += 1u64
+        }
+        let mac: [u8; 32] = std.crypto.hmac_sha256(hm.secret.view_of(), msg.view_of())
+        let sig_hex: str = hex_encode_lower(mac[0u64..32u64])
+        inject.push(HeaderPair { name: hm.timestamp_header.clone(), value: ts_s })
+        inject.push(HeaderPair { name: hm.header.clone(), value: sig_hex })
+    }
+}
+
+priv fn compute_remaining_strip(policy: CompiledAuthPolicy, inject: Vec<HeaderPair>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < policy.strip_request_headers.len() {
+        let h: str = policy.strip_request_headers[i].clone()
+        if !headers_contains(inject.clone(), h.clone()) {
+            out.push(h)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_auth_outcome(
+    policy: CompiledAuthPolicy,
+    ctx: VerifiedAuthContext,
+    from_cache: bool,
+) -> AuthOutcome needs { std.sys.Clock } {
+    let inject: Vec<HeaderPair> = ctx.inject_headers.clone()
+    append_static_and_hmac(policy, mut inject)
+    let remaining_strip_headers: Vec<str> = compute_remaining_strip(policy, inject.clone())
+    let expose: Vec<HeaderPair> = if from_cache {
+        let out: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(ctx.expose_headers.len())
+        let i: u64 = 0u64
+        while i < ctx.expose_headers.len() {
+            let pair: HeaderPair = ctx.expose_headers[i].clone()
+            if eq_ci(pair.name.clone(), HDR_X_AUTH_CACHE) {
+                out.push(HeaderPair { name: pair.name, value: policy.gateway_cache_hit_value.clone() })
+            } else {
+                out.push(pair)
+            }
+            i += 1u64
+        }
+        out
+    } else {
+        ctx.expose_headers.clone()
+    }
+    AuthOutcome {
+        inject_headers: inject,
+        expose_headers: expose,
+        remaining_strip_headers,
+        from_gateway_cache: from_cache,
+    }
+}
+
+priv enum AuthResolveResult {
+    CachedOk { ctx: VerifiedAuthContext, cacheable: bool },
+    Denied { denied: AuthDenied },
+    UpstreamErr { message: str },
+}
+
+priv fn merge_header_pairs(mut base: Vec<HeaderPair>, overrides: Vec<HeaderPair>) {
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        headers_set(mut base, overrides[i].name.clone(), overrides[i].value.clone())
+        i += 1u64
+    }
+}
+
+priv fn clamp_ttl_secs(configured: u64, jwt_rem: Option<u64>) -> u64 {
+    match jwt_rem {
+        .Some(r) => std.num.min<u64>(configured, r),
+        .None => configured,
+    }
+}
+
+priv fn compute_upstream_auth_ttl(policy: CompiledAuthPolicy, resp_headers: Vec<HeaderPair>, log_json: bool) -> (bool, u64) needs { std.sys.Stdio } {
+    if policy.cache_ttl_secs == 0u64 { return (false, 0u64) }
+    if !policy.respect_cache_control { return (true, policy.cache_ttl_secs) }
+    let .Some(cc) = headers_get(resp_headers, HDR_CACHE_CONTROL) else {
+        return (true, policy.cache_ttl_secs)
+    }
+    let max_age: Option<u64> = Option.None
+    let parts: Vec<str> = split_csv(cc.clone())
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let d: str = parts[i].clone()
+        i += 1u64
+        if eq_ci(d.clone(), "no-store") || eq_ci(d.clone(), "no-cache") {
+            record_cc_skip(policy, cc, log_json)
+            return (false, 0u64)
+        }
+        if strip_prefix_ci(d, "max-age=") is .Some(rest) {
+            let t: str = trim_ascii(rest)
+            let s: u64 = 0u64
+            let e: u64 = t.len()
+            if e > s && t.byte(s) == 34u8 { s += 1u64 }
+            if e > s && t.byte(e - 1u64) == 34u8 { e -= 1u64 }
+            if parse_u64_slice(t, s, e) is .Some(secs) {
+                max_age = Option.Some(secs)
+            }
+        }
+    }
+    match max_age {
+        .Some(0u64) => {
+            record_cc_skip(policy, cc, log_json)
+            (false, 0u64)
+        },
+        .Some(secs) => (true, std.num.min<u64>(secs, policy.cache_ttl_secs)),
+        .None => (true, policy.cache_ttl_secs),
+    }
+}
+
+priv fn record_cc_skip(policy: CompiledAuthPolicy, cc: str, log_json: bool) needs { std.sys.Stdio } {
+    let _ = policy.cache_skipped_cache_control.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    if !policy.warned_cache_control_skip.swap(true, std.sync.Ordering.Relaxed) {
+        log_warn(
+            log_json,
+            "Auth policy '${policy.name}' skipped cache due to Cache-Control '$cc' — set respect_cache_control = false or return max-age=N to cache",
+        )
+    }
+}
+
+priv fn call_auth_upstream(
+    policy: CompiledAuthPolicy,
+    cluster: UpstreamCluster,
+    path: str,
+    req_headers: Vec<HeaderPair>,
+    original_uri: str,
+    request_id: str,
+    request_id_header: str,
+    log_json: bool,
+) -> AuthResolveResult needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let _ = policy.upstream_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+
+    let n_nodes: u64 = std.num.max<u64>(cluster_node_count(cluster), 1u64)
+    let max_attempts: u64 = std.num.min<u64>(cluster.retries + 1u64, n_nodes)
+    let excluded: Option<u64> = Option.None
+
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        let now_ms: u64 = monotonic_ms()
+        let picked: PickOutcome = cluster_pick_node_with_backpressure(cluster, excluded, now_ms)
+        let (node_idx, node_shared) = match move picked {
+            PickOutcome.Selected { idx, node } => (idx, move node),
+            PickOutcome.Overloaded => return AuthResolveResult.UpstreamErr {
+                message: "Auth upstream overloaded",
+            },
+            PickOutcome.Unavailable => return AuthResolveResult.UpstreamErr {
+                message: "No healthy nodes available for auth upstream",
+            },
+        }
+        defer release_shared_node(move node_shared)
+
+        let hdrs: Vec<HeaderPair> = Vec.new()
+        headers_set(mut hdrs, request_id_header.clone(), request_id.clone())
+        headers_set(mut hdrs, HDR_X_OXIDE_DEADLINE_MS, "${policy.timeout_ms}")
+        headers_set(mut hdrs, HDR_CONTENT_LENGTH, "0")
+        let fi: u64 = 0u64
+        while fi < policy.forward_headers.len() {
+            let fnm: str = policy.forward_headers[fi].clone()
+            if headers_get(req_headers.clone(), fnm.clone()) is .Some(v) {
+                headers_set(mut hdrs, fnm, v)
+            }
+            fi += 1u64
+        }
+        if policy.original_uri_header is .Some(oh) {
+            headers_set(mut hdrs, oh.clone(), original_uri.clone())
+        }
+
+        let up_req: UpstreamRequest = UpstreamRequest {
+            method: policy.method.clone(),
+            path_and_query: path.clone(),
+            headers: hdrs,
+            body: Vec.new(),
+        }
+
+        let started_ns: u64 = monotonic_ns()
+        let resp_res: Result<UpstreamResponse, UpstreamSendError> = std.sync.Shared.with<UpstreamNode, Result<UpstreamResponse, UpstreamSendError>>(
+            node_shared,
+            |node: UpstreamNode| -> Result<UpstreamResponse, UpstreamSendError> {
+                let _ = node.in_flight.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                sharded_inc(node.total_requests, attempt)
+                let r: Result<UpstreamResponse, UpstreamSendError> = try {
+                    Result.Ok(cluster_send_request(cluster, node, up_req, policy.timeout_ms)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = node.in_flight.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+                r
+            },
+        )
+
+        match resp_res {
+            Result.Err(_) => {
+                let err_ms: u64 = monotonic_ms()
+                std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                    node_record_error(node, cluster.circuit_breaker.clone(), err_ms)
+                })
+                excluded = Option.Some(node_idx)
+                attempt += 1u64
+                if attempt < max_attempts { continue }
+                return AuthResolveResult.UpstreamErr { message: "Auth upstream request failed" }
+            },
+            Result.Ok(resp) => {
+                if headers_get(resp.headers.clone(), HDR_X_OXIDE_LOAD) is .Some(load_s) {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                        node_apply_inband_load_header(node, load_s.clone())
+                    })
+                }
+                if resp.status == 503u16 && attempt + 1u64 < max_attempts {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                        node_mark_draining(node)
+                    })
+                    excluded = Option.Some(node_idx)
+                    attempt += 1u64
+                    continue
+                }
+                let elapsed_us: u64 = (monotonic_ns() - started_ns) / 1000u64
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                        node_record_success(node, elapsed_us)
+                    })
+                    let (cacheable, ttl_secs) = compute_upstream_auth_ttl(policy, resp.headers.clone(), log_json)
+                    let inject_headers: Vec<HeaderPair> = Vec.new()
+                    let ci: u64 = 0u64
+                    while ci < policy.copy_response_headers.len() {
+                        let (src, dst) = policy.copy_response_headers[ci].clone()
+                        if headers_get(resp.headers.clone(), src) is .Some(v) {
+                            inject_headers.push(HeaderPair { name: dst, value: v })
+                        }
+                        ci += 1u64
+                    }
+                    let expose_headers: Vec<HeaderPair> = Vec.new()
+                    let ei: u64 = 0u64
+                    while ei < policy.expose_response_headers.len() {
+                        let (src, dst) = policy.expose_response_headers[ei].clone()
+                        if headers_get(resp.headers.clone(), src) is .Some(v) {
+                            expose_headers.push(HeaderPair { name: dst, value: v })
+                        }
+                        ei += 1u64
+                    }
+                    let now_ns: u64 = monotonic_ns()
+                    return AuthResolveResult.CachedOk {
+                        ctx: VerifiedAuthContext {
+                            inject_headers,
+                            expose_headers,
+                            ttl_secs,
+                            expires_at_ns: now_ns + ttl_secs * 1_000_000_000u64,
+                        },
+                        cacheable,
+                    }
+                }
+                if resp.status == 401u16 || resp.status == 403u16 {
+                    std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                        node_record_success(node, elapsed_us)
+                    })
+                    let ct: Option<str> = headers_get(resp.headers, HDR_CONTENT_TYPE)
+                    let body: Vec<u8> = if policy.passthrough_error_body && resp.body.len() > 0u64 {
+                        resp.body
+                    } else if resp.status == 401u16 {
+                        std.bytes.of_str("{\"error\":\"unauthorized\"}")
+                    } else {
+                        std.bytes.of_str("{\"error\":\"forbidden\"}")
+                    }
+                    return AuthResolveResult.Denied {
+                        denied: AuthDenied { status: resp.status, content_type: ct, body },
+                    }
+                }
+                let err_ms2: u64 = monotonic_ms()
+                std.sync.Shared.with<UpstreamNode, ()>(node_shared, |node: UpstreamNode| {
+                    node_record_error(node, cluster.circuit_breaker.clone(), err_ms2)
+                })
+                return AuthResolveResult.UpstreamErr {
+                    message: "Auth upstream returned unexpected status ${resp.status}",
+                }
+            },
+        }
+    }
+
+    AuthResolveResult.UpstreamErr { message: "Exhausted auth upstream retries" }
+}
+
+priv fn resolve_tiered(
+    policy: CompiledAuthPolicy,
+    req_headers: Vec<HeaderPair>,
+    original_uri: str,
+    request_id: str,
+    request_id_header: str,
+    upstreams: Vec<std.sync.Shared<UpstreamCluster>>,
+    log_json: bool,
+) -> AuthResolveResult needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    // Tier 2a: Local JWT / JWKS verification
+    let jwt_verified: Option<JwtVerified> = Option.None
+    if policy.jwt is .Some(jv) {
+        match jwt_verify_headers(jv, req_headers.clone()) {
+            JwtVerifyResult.Ok { verified } => {
+                if jv.mode == JwtMode.Standalone {
+                    let _ = policy.jwt_local_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    let ttl_s: u64 = clamp_ttl_secs(policy.cache_ttl_secs, verified.remaining_ttl_secs)
+                    let expose: Vec<HeaderPair> = [HeaderPair { name: HDR_X_AUTH_CACHE, value: jv.cache_header_value.clone() }]
+                    let now_ns: u64 = monotonic_ns()
+                    return AuthResolveResult.CachedOk {
+                        ctx: VerifiedAuthContext {
+                            inject_headers: verified.headers,
+                            expose_headers: expose,
+                            ttl_secs: ttl_s,
+                            expires_at_ns: now_ns + ttl_s * 1_000_000_000u64,
+                        },
+                        cacheable: ttl_s > 0u64,
+                    }
+                }
+                jwt_verified = Option.Some(verified)
+            },
+            JwtVerifyResult.MissingToken => {
+                let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return AuthResolveResult.Denied {
+                    denied: AuthDenied {
+                        status: 401u16,
+                        content_type: Option.Some("application/json"),
+                        body: std.bytes.of_str("{\"error\":\"unauthorized\",\"message\":\"Missing bearer token\"}"),
+                    },
+                }
+            },
+            JwtVerifyResult.InvalidToken { .. } => {
+                let _ = policy.jwt_rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return AuthResolveResult.Denied {
+                    denied: AuthDenied {
+                        status: 401u16,
+                        content_type: Option.Some("application/json"),
+                        body: std.bytes.of_str("{\"error\":\"invalid_token\",\"message\":\"Invalid or expired token\"}"),
+                    },
+                }
+            },
+            JwtVerifyResult.JwksUnavailable { message } => {
+                return AuthResolveResult.UpstreamErr { message }
+            },
+        }
+    }
+
+    let jwt_claims: Option<std.json.Value> = match jwt_verified.clone() {
+        .Some(v) => Option.Some(v.claims),
+        .None => Option.None,
+    }
+    let jwt_rem_ttl: Option<u64> = match jwt_verified.clone() {
+        .Some(v) => v.remaining_ttl_secs,
+        .None => Option.None,
+    }
+
+    // Tier 2b: Direct Redis auth-cache read
+    if policy.redis is .Some(rs) {
+        let (rlookup, r_hdr_val) = std.sync.Shared.with<CompiledRedisAuth, (RedisLookupResult, str)>(
+            rs,
+            |ra: CompiledRedisAuth| -> (RedisLookupResult, str) {
+                (redis_lookup(ra, req_headers.clone(), jwt_claims.clone()), ra.cache_header_value.clone())
+            },
+        )
+        match rlookup {
+            RedisLookupResult.Hit { hit } => {
+                let inject: Vec<HeaderPair> = match jwt_verified.clone() {
+                    .Some(v) => v.headers,
+                    .None => Vec.new(),
+                }
+                merge_header_pairs(mut inject, hit.inject_headers)
+                let ttl_s: u64 = clamp_ttl_secs(policy.cache_ttl_secs, jwt_rem_ttl)
+                let expose: Vec<HeaderPair> = [HeaderPair { name: HDR_X_AUTH_CACHE, value: r_hdr_val }]
+                let now_ns: u64 = monotonic_ns()
+                return AuthResolveResult.CachedOk {
+                    ctx: VerifiedAuthContext {
+                        inject_headers: inject,
+                        expose_headers: expose,
+                        ttl_secs: ttl_s,
+                        expires_at_ns: now_ns + ttl_s * 1_000_000_000u64,
+                    },
+                    cacheable: ttl_s > 0u64,
+                }
+            },
+            RedisLookupResult.Miss => {
+                if policy.upstream_idx is .None {
+                    return AuthResolveResult.Denied {
+                        denied: AuthDenied {
+                            status: 401u16,
+                            content_type: Option.Some("application/json"),
+                            body: std.bytes.of_str("{\"error\":\"unauthorized\"}"),
+                        },
+                    }
+                }
+            },
+            RedisLookupResult.Error { message } => {
+                if policy.upstream_idx is .None {
+                    return AuthResolveResult.UpstreamErr { message }
+                }
+            },
+        }
+    }
+
+    // Tier 3: Upstream HTTP subrequest fallback
+    let .Some(up_idx) = policy.upstream_idx else {
+        return AuthResolveResult.UpstreamErr { message: "No fallback auth upstream configured" }
+    }
+    let .Some(path) = policy.path.clone() else {
+        return AuthResolveResult.UpstreamErr { message: "No fallback auth path configured" }
+    }
+    if up_idx >= upstreams.len() {
+        return AuthResolveResult.UpstreamErr { message: "Auth upstream index out of range" }
+    }
+
+    let up_res: AuthResolveResult = std.sync.Shared.with<UpstreamCluster, AuthResolveResult>(
+        upstreams[up_idx],
+        |cluster: UpstreamCluster| -> AuthResolveResult {
+            call_auth_upstream(
+                policy,
+                cluster,
+                path,
+                req_headers.clone(),
+                original_uri,
+                request_id,
+                request_id_header,
+                log_json,
+            )
+        },
+    )
+
+    match up_res {
+        AuthResolveResult.CachedOk { ctx, cacheable } => {
+            let final_ctx: VerifiedAuthContext = ctx
+            if jwt_verified is .Some(jv) {
+                let merged: Vec<HeaderPair> = jv.headers
+                merge_header_pairs(mut merged, final_ctx.inject_headers)
+                let new_ttl: u64 = clamp_ttl_secs(final_ctx.ttl_secs, jwt_rem_ttl)
+                let now_ns: u64 = monotonic_ns()
+                final_ctx = VerifiedAuthContext {
+                    inject_headers: merged,
+                    expose_headers: final_ctx.expose_headers,
+                    ttl_secs: new_ttl,
+                    expires_at_ns: now_ns + new_ttl * 1_000_000_000u64,
+                }
+            }
+            if cacheable {
+                if policy.redis is .Some(rs) {
+                    std.sync.Shared.with<CompiledRedisAuth, ()>(rs, |ra: CompiledRedisAuth| {
+                        if ra.write_through {
+                            redis_write_back(ra, req_headers.clone(), jwt_claims.clone(), final_ctx.inject_headers.clone(), final_ctx.ttl_secs)
+                        }
+                    })
+                }
+            }
+            AuthResolveResult.CachedOk { ctx: final_ctx, cacheable }
+        },
+        other => other,
+    }
+}
+
+pub fn auth_verify(
+    policy: CompiledAuthPolicy,
+    req_headers: Vec<HeaderPair>,
+    original_uri: str,
+    request_id: str,
+    request_id_header: str,
+    upstreams: Vec<std.sync.Shared<UpstreamCluster>>,
+    stripe: u64,
+    log_json: bool,
+) -> AuthDecision needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    sharded_inc(policy.total_checks, stripe)
+
+    if !policy.cache_enabled {
+        return match resolve_tiered(policy, req_headers, original_uri, request_id, request_id_header, upstreams, log_json) {
+            AuthResolveResult.CachedOk { ctx, .. } => AuthDecision.Allow {
+                outcome: build_auth_outcome(policy, ctx, false),
+            },
+            AuthResolveResult.Denied { denied } => {
+                let _ = policy.denied.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                AuthDecision.Deny { denied }
+            },
+            AuthResolveResult.UpstreamErr { message } => {
+                let _ = policy.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                AuthDecision.UpstreamError { message }
+            },
+        }
+    }
+
+    let key: str = auth_compute_cache_key_hex(policy, req_headers.clone())
+    let now_ns: u64 = monotonic_ns()
+
+    // Tier 1 Fast Path: warm in-memory RAM hit
+    if auth_cache_get(policy, key.clone(), now_ns) is .Some(cached) {
+        sharded_inc(policy.cache_hits, stripe)
+        return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
+    }
+
+    // Singleflight coalescing: wait briefly if another task is already fetching the exact same key
+    if !auth_sf_try_claim(policy, key.clone(), now_ns) {
+        let wait_deadline_ns: u64 = now_ns + policy.timeout_ms * 1_000_000u64
+        while monotonic_ns() < wait_deadline_ns {
+            std.time.sleep(std.time.millis(2i64))
+            let cur_ns: u64 = monotonic_ns()
+            if auth_cache_get(policy, key.clone(), cur_ns) is .Some(cached) {
+                let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
+            }
+            if !auth_sf_is_inflight(policy, key.clone()) {
+                break
+            }
+        }
+        // Leader finished without caching (e.g. denied or no-store) or timed out; re-check cache once
+        let cur2: u64 = monotonic_ns()
+        if auth_cache_get(policy, key.clone(), cur2) is .Some(cached) {
+            let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
+        }
+        // Try claiming leadership now
+        let _ = auth_sf_try_claim(policy, key.clone(), cur2)
+    }
+
+    defer auth_sf_release(policy, key.clone())
+
+    // Double-check after winning leadership
+    let now2: u64 = monotonic_ns()
+    if auth_cache_get(policy, key.clone(), now2) is .Some(cached) {
+        let _ = policy.coalesced_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        return AuthDecision.Allow { outcome: build_auth_outcome(policy, cached, true) }
+    }
+
+    match resolve_tiered(policy, req_headers, original_uri, request_id, request_id_header, upstreams, log_json) {
+        AuthResolveResult.CachedOk { ctx, cacheable } => {
+            if cacheable && ctx.ttl_secs > 0u64 {
+                auth_cache_put(policy, key, ctx.clone(), monotonic_ns())
+            }
+            AuthDecision.Allow { outcome: build_auth_outcome(policy, ctx, false) }
+        },
+        AuthResolveResult.Denied { denied } => {
+            let _ = policy.denied.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            AuthDecision.Deny { denied }
+        },
+        AuthResolveResult.UpstreamErr { message } => {
+            let _ = policy.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            AuthDecision.UpstreamError { message }
+        },
+    }
+}

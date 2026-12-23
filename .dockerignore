@@ -1,4 +1,4 @@
-target/
+.blood/
 .git/
 .github/
 .DS_Store

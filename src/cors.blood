@@ -1,0 +1,184 @@
+namespace oxide_gateway
+
+pub struct CompiledCors {
+    pub allow_any_origin: bool,
+    pub allowed_origins: Vec<str>,
+    pub allow_methods_header: str,
+    pub allow_headers_header: Option<str>,
+    pub mirror_request_headers: bool,
+    pub expose_headers_header: Option<str>,
+    pub allow_credentials: bool,
+    pub max_age_header: str,
+}
+
+pub struct CorsPreflightResponse {
+    pub status: u16,
+    pub headers: Vec<HeaderPair>,
+}
+
+pub fn compile_cors(cfg: CorsConfig) -> CompiledCors fails { ConfigError } {
+    if cfg.allow_origins.len() == 0u64 {
+        fail ConfigError { message: "CORS allow_origins cannot be empty" }
+    }
+    let allow_any_origin: bool = false
+    let allowed_origins: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < cfg.allow_origins.len() {
+        let o: str = trim_end_slashes(trim_ascii(cfg.allow_origins[i].clone()))
+        if o == "*" {
+            allow_any_origin = true
+        } else if o.len() > 0u64 {
+            allowed_origins.push(o)
+        }
+        i += 1u64
+    }
+    if allow_any_origin && cfg.allow_credentials {
+        fail ConfigError {
+            message: "CORS cannot combine allow_origins = [\"*\"] with allow_credentials = true",
+        }
+    }
+
+    let methods_upper: Vec<str> = Vec.new()
+    let mi: u64 = 0u64
+    while mi < cfg.allow_methods.len() {
+        let m: str = to_ascii_upper(trim_ascii(cfg.allow_methods[mi].clone()))
+        if m.len() > 0u64 {
+            methods_upper.push(m)
+        }
+        mi += 1u64
+    }
+    let allow_methods_header: str = join_strs(methods_upper, ", ")
+
+    let mirror_request_headers: bool = false
+    let hdr_items: Vec<str> = Vec.new()
+    let hi: u64 = 0u64
+    while hi < cfg.allow_headers.len() {
+        let h: str = trim_ascii(cfg.allow_headers[hi].clone())
+        if h == "*" {
+            mirror_request_headers = true
+        } else if h.len() > 0u64 {
+            hdr_items.push(h)
+        }
+        hi += 1u64
+    }
+    let allow_headers_header: Option<str> = if mirror_request_headers || hdr_items.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(join_strs(hdr_items, ", "))
+    }
+
+    let exp_items: Vec<str> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < cfg.expose_headers.len() {
+        let h: str = trim_ascii(cfg.expose_headers[ei].clone())
+        if h.len() > 0u64 {
+            exp_items.push(h)
+        }
+        ei += 1u64
+    }
+    let expose_headers_header: Option<str> = if exp_items.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(join_strs(exp_items, ", "))
+    }
+
+    CompiledCors {
+        allow_any_origin,
+        allowed_origins,
+        allow_methods_header,
+        allow_headers_header,
+        mirror_request_headers,
+        expose_headers_header,
+        allow_credentials: cfg.allow_credentials,
+        max_age_header: "${cfg.max_age_secs}",
+    }
+}
+
+pub fn cors_match_origin(cors: CompiledCors, origin: str) -> Option<str> {
+    let raw: str = trim_end_slashes(trim_ascii(origin))
+    if cors.allow_any_origin {
+        return Option.Some("*")
+    }
+    let i: u64 = 0u64
+    while i < cors.allowed_origins.len() {
+        if cors.allowed_origins[i] == raw {
+            return Option.Some(raw)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Detects and answers a CORS preflight (`OPTIONS` with `Origin` + `Access-Control-Request-Method`)
+/// directly at the edge (`204 No Content`, zero auth/upstream hops).
+pub fn cors_try_handle_preflight(
+    cors: CompiledCors,
+    method: str,
+    req_headers: Vec<HeaderPair>,
+    request_id_header: str,
+    request_id: str,
+) -> Option<CorsPreflightResponse> {
+    if !eq_ci(method, "OPTIONS") { return Option.None }
+    let .Some(origin) = headers_get(req_headers, HDR_ORIGIN) else { return Option.None }
+    if !headers_contains(req_headers, HDR_ACCESS_CONTROL_REQUEST_METHOD) {
+        return Option.None
+    }
+
+    let hdrs: Vec<HeaderPair> = Vec.new()
+    headers_set(mut hdrs, request_id_header, request_id)
+    headers_set(mut hdrs, HDR_VARY, "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+
+    if cors_match_origin(cors, origin) is .Some(allowed_origin) {
+        headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin)
+        headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_METHODS, cors.allow_methods_header.clone())
+        if cors.mirror_request_headers {
+            match headers_get(req_headers, HDR_ACCESS_CONTROL_REQUEST_HEADERS) {
+                .Some(req_h) => headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_HEADERS, req_h),
+                .None => headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+            }
+        } else if cors.allow_headers_header is .Some(h) {
+            headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_HEADERS, h.clone())
+        }
+        if cors.allow_credentials {
+            headers_set(mut hdrs, HDR_ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+        }
+        headers_set(mut hdrs, HDR_ACCESS_CONTROL_MAX_AGE, cors.max_age_header.clone())
+    }
+
+    Option.Some(CorsPreflightResponse { status: 204u16, headers: hdrs })
+}
+
+/// Injects CORS headers onto an actual response (including 4xx/5xx gateway error responses).
+pub fn cors_apply_response_headers(
+    cors: CompiledCors,
+    req_origin: Option<str>,
+    mut resp_headers: Vec<HeaderPair>,
+) {
+    let .Some(origin) = req_origin else { return }
+    let .Some(allowed_origin) = cors_match_origin(cors, origin) else { return }
+
+    headers_set(mut resp_headers, HDR_ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin)
+    if cors.allow_credentials {
+        headers_set(mut resp_headers, HDR_ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+    }
+    if cors.expose_headers_header is .Some(exp) {
+        headers_set(mut resp_headers, HDR_ACCESS_CONTROL_EXPOSE_HEADERS, exp.clone())
+    }
+    if !cors.allow_any_origin {
+        append_vary_origin(mut resp_headers)
+    }
+}
+
+priv fn append_vary_origin(mut headers: Vec<HeaderPair>) {
+    if headers_get(headers, HDR_VARY) is .Some(existing) {
+        let parts: Vec<str> = split_csv(existing.clone())
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if eq_ci(parts[i], "origin") { return }
+            i += 1u64
+        }
+        headers_set(mut headers, HDR_VARY, "$existing, Origin")
+    } else {
+        headers_set(mut headers, HDR_VARY, "Origin")
+    }
+}

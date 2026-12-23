@@ -1,0 +1,614 @@
+namespace oxide_gateway
+
+pub const COMPRESS_MIN_BYTES: u64 = 256u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientEncoding {
+    Identity,
+    Gzip,
+    Zstd,
+}
+
+@derive(Copy)
+pub struct CacheTtlPolicy {
+    pub fresh_ttl_ns: u64,
+    pub swr_ttl_ns: u64,
+    pub sie_ttl_ns: u64,
+}
+
+pub struct CachedResponse {
+    pub status: u16,
+    pub base_headers: Vec<HeaderPair>,
+    pub body: Vec<u8>,
+    pub zstd_body: Option<Vec<u8>>,
+    pub gzip_body: Option<Vec<u8>>,
+    pub etag: Option<str>,
+    pub fresh_until_ns: u64,
+    pub swr_until_ns: u64,
+    pub sie_until_ns: u64,
+    pub cache_ttl_ns: u64,
+    pub compressible: bool,
+}
+
+pub enum EdgeCacheLookup {
+    Fresh { entry: CachedResponse },
+    StaleRevalidate { entry: CachedResponse, trigger_refresh: bool },
+    StaleErrorFallback { entry: CachedResponse },
+    Miss,
+}
+
+pub struct TagIndexState {
+    pub tags: Map<str, Vec<str>>,
+    pub revalidating: Map<str, bool>,
+    pub inflight_keys: Map<str, u64>,
+}
+
+pub struct RouteEdgeCache {
+    pub route_idx: u64,
+    pub default_ttl_ns: u64,
+    pub default_swr_ns: u64,
+    pub default_sie_ns: u64,
+    pub max_body_bytes: u64,
+    pub cache_authenticated: bool,
+    pub vary_headers: Vec<str>,
+    pub compress: bool,
+    pub store: cache.ShardedCache<str, CachedResponse>,
+    pub meta: std.sync.Shared<std.sync.Mutex<TagIndexState>>,
+    pub hits: ShardedCounter,
+    pub stale_hits: ShardedCounter,
+    pub coalesced_hits: std.sync.Atomic<u64>,
+    pub misses: std.sync.Atomic<u64>,
+    pub tag_purges: std.sync.Atomic<u64>,
+}
+
+pub fn new_route_edge_cache(route_idx: u64, cfg: RouteCacheConfig) -> RouteEdgeCache fails { ConfigError } {
+    let vary_headers: Vec<str> = Vec.with_capacity<str>(cfg.vary_headers.len())
+    let i: u64 = 0u64
+    while i < cfg.vary_headers.len() {
+        vary_headers.push(to_ascii_lower(trim_ascii(cfg.vary_headers[i].clone())))
+        i += 1u64
+    }
+    let ttl_s: u64 = std.num.max<u64>(cfg.ttl_secs, 1u64)
+    let grace_s: u64 = if cfg.stale_while_revalidate_secs > cfg.stale_if_error_secs {
+        cfg.stale_while_revalidate_secs
+    } else {
+        cfg.stale_if_error_secs
+    }
+    let ccfg: cache.Config = cache.Config {
+        max_entries: std.num.max<u64>(cfg.max_entries, 100u64),
+        ttl_ns: (ttl_s + grace_s) * 1_000_000_000u64,
+        policy: cache.Policy.TinyLfu,
+    }
+    let store: cache.ShardedCache<str, CachedResponse> = try {
+        cache.ShardedCache.new<str, CachedResponse>(ccfg, 16u64)?
+    } catch {
+        _ => fail ConfigError { message: "Failed to initialize RouteEdgeCache" },
+    }
+    RouteEdgeCache {
+        route_idx,
+        default_ttl_ns: ttl_s * 1_000_000_000u64,
+        default_swr_ns: cfg.stale_while_revalidate_secs * 1_000_000_000u64,
+        default_sie_ns: cfg.stale_if_error_secs * 1_000_000_000u64,
+        max_body_bytes: cfg.max_body_bytes,
+        cache_authenticated: cfg.cache_authenticated,
+        vary_headers,
+        compress: cfg.compress,
+        store: move store,
+        meta: std.sync.Shared.new_mutex<TagIndexState>(TagIndexState {
+            tags: Map.new<str, Vec<str>>(),
+            revalidating: Map.new<str, bool>(),
+            inflight_keys: Map.new<str, u64>(),
+        }),
+        hits: new_sharded_counter(),
+        stale_hits: new_sharded_counter(),
+        coalesced_hits: std.sync.Atomic.new<u64>(0u64),
+        misses: std.sync.Atomic.new<u64>(0u64),
+        tag_purges: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn edge_cache_is_request_eligible(ec: RouteEdgeCache, method: str, headers: Vec<HeaderPair>) -> bool {
+    if !eq_ci(method.clone(), "GET") && !eq_ci(method, "HEAD") { return false }
+    if !ec.cache_authenticated {
+        if headers_contains(headers.clone(), HDR_AUTHORIZATION) || headers_contains(headers.clone(), HDR_COOKIE) {
+            return false
+        }
+    }
+    if headers_get(headers, HDR_CACHE_CONTROL) is .Some(cc) {
+        let parts: Vec<str> = split_csv(cc)
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if eq_ci(parts[i], "no-store") || eq_ci(parts[i], "no-cache") { return false }
+            i += 1u64
+        }
+    }
+    true
+}
+
+pub fn edge_cache_compute_key(
+    ec: RouteEdgeCache,
+    host: Option<str>,
+    path_and_query: str,
+    headers: Vec<HeaderPair>,
+    auth_inject: Vec<HeaderPair>,
+    route_add: Vec<HeaderPair>,
+) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if host is .Some(h) { buf.push_str(h) }
+    buf.push_byte(0u8)
+    buf.push_str(path_and_query)
+    buf.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < ec.vary_headers.len() {
+        let vn: str = ec.vary_headers[i].clone()
+        buf.push_str(vn.clone())
+        buf.push_byte(58u8)
+        let val_opt: Option<str> = match headers_get_last(route_add.clone(), vn.clone()) {
+            .Some(x) => Option.Some(x),
+            .None => match headers_get_last(auth_inject.clone(), vn.clone()) {
+                .Some(x) => Option.Some(x),
+                .None => headers_get(headers.clone(), vn),
+            },
+        }
+        if val_opt is .Some(v) { buf.push_str(v) }
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
+    hex_encode_lower(digest[0u64..16u64])
+}
+
+pub fn make_cached_response(
+    status: u16,
+    headers: Vec<HeaderPair>,
+    body: Vec<u8>,
+    policy: CacheTtlPolicy,
+    allow_compress: bool,
+    now_ns: u64,
+) -> CachedResponse {
+    let fresh_until_ns: u64 = now_ns + policy.fresh_ttl_ns
+    let swr_until_ns: u64 = fresh_until_ns + policy.swr_ttl_ns
+    let sie_until_ns: u64 = fresh_until_ns + policy.sie_ttl_ns
+    let grace: u64 = if policy.swr_ttl_ns > policy.sie_ttl_ns { policy.swr_ttl_ns } else { policy.sie_ttl_ns }
+    let cache_ttl_ns: u64 = policy.fresh_ttl_ns + grace
+
+    let already_enc: bool = headers_contains(headers.clone(), HDR_CONTENT_ENCODING)
+    let ct: str = headers_get(headers.clone(), HDR_CONTENT_TYPE) ?? ""
+    let compressible: bool = allow_compress
+        && !already_enc
+        && body.len() >= COMPRESS_MIN_BYTES
+        && is_compressible_content_type(ct)
+
+    let etag: Option<str> = match headers_get(headers.clone(), HDR_ETAG) {
+        .Some(e) => Option.Some(e),
+        .None => {
+            let d: [u8; 32] = std.hash.blake3(body.view_of())
+            let h16: str = hex_encode_lower(d[0u64..8u64])
+            Option.Some("W/\"$h16\"")
+        },
+    }
+
+    let base_headers: Vec<HeaderPair> = Vec.with_capacity<HeaderPair>(headers.len() + 3u64)
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if !eq_ci(headers[i].name, HDR_CONTENT_LENGTH) {
+            base_headers.push(headers[i].clone())
+        }
+        i += 1u64
+    }
+    if compressible && !headers_contains(base_headers.clone(), HDR_VARY) {
+        headers_set(mut base_headers, HDR_VARY, "Accept-Encoding")
+    }
+    if etag is .Some(et) {
+        if !headers_contains(base_headers.clone(), HDR_ETAG) {
+            headers_set(mut base_headers, HDR_ETAG, et)
+        }
+    }
+
+    let zstd_body: Option<Vec<u8>> = if compressible {
+        compress_zstd_bytes(body.view_of())
+    } else {
+        Option.None
+    }
+    let gzip_body: Option<Vec<u8>> = if compressible {
+        compress_gzip_bytes(body.view_of())
+    } else {
+        Option.None
+    }
+
+    CachedResponse {
+        status,
+        base_headers,
+        body: body.clone(),
+        zstd_body,
+        gzip_body,
+        etag,
+        fresh_until_ns,
+        swr_until_ns,
+        sie_until_ns,
+        cache_ttl_ns,
+        compressible,
+    }
+}
+
+pub fn edge_cache_get_raw(ec: RouteEdgeCache, key: str, now_ns: u64) -> Option<CachedResponse> {
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedResponse>> = ec.store.shard_for_str(key.clone())
+    std.sync.Mutex.with<cache.Cache<str, CachedResponse>, Option<CachedResponse>>(
+        shard,
+        |mut c: cache.Cache<str, CachedResponse>| -> Option<CachedResponse> {
+            match c.peek_view_at(key, now_ns) {
+                .Some(ev) => Option.Some(ev.to_owned()),
+                .None => Option.None,
+            }
+        },
+    )
+}
+
+pub fn edge_cache_put(ec: RouteEdgeCache, key: str, entry: CachedResponse, now_ns: u64) {
+    let ttl_ns: u64 = entry.cache_ttl_ns
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedResponse>> = ec.store.shard_for_str(key.clone())
+    let k: str = key.clone()
+    let e: CachedResponse = entry.clone()
+    std.sync.Mutex.with<cache.Cache<str, CachedResponse>, ()>(
+        shard,
+        |mut c: cache.Cache<str, CachedResponse>| {
+            let _ = c.put_with_ttl(move k, move e, ttl_ns, now_ns)
+        },
+    )
+    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
+        let _ = m.revalidating.remove(key)
+    })
+}
+
+pub fn edge_cache_invalidate_key(ec: RouteEdgeCache, key: str) {
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedResponse>> = ec.store.shard_for_str(key.clone())
+    std.sync.Mutex.with<cache.Cache<str, CachedResponse>, ()>(
+        shard,
+        |mut c: cache.Cache<str, CachedResponse>| {
+            let _ = c.remove(key)
+        },
+    )
+}
+
+pub fn edge_cache_lookup_fast(ec: RouteEdgeCache, key: str, now_ns: u64, stripe: u64) -> EdgeCacheLookup {
+    let .Some(entry) = edge_cache_get_raw(ec, key.clone(), now_ns) else {
+        return EdgeCacheLookup.Miss
+    }
+    if now_ns <= entry.fresh_until_ns {
+        sharded_inc(ec.hits, stripe)
+        return EdgeCacheLookup.Fresh { entry }
+    }
+    if now_ns <= entry.swr_until_ns {
+        sharded_inc(ec.stale_hits, stripe)
+        let trigger: bool = std.sync.Shared.with_mutex<TagIndexState, bool>(
+            ec.meta,
+            |mut m: TagIndexState| -> bool {
+                let already: bool = try { m.revalidating.get(key.clone())? } catch { NotFound {} => false }
+                if already {
+                    false
+                } else {
+                    m.revalidating.insert(key.clone(), true)
+                    true
+                }
+            },
+        )
+        return EdgeCacheLookup.StaleRevalidate { entry, trigger_refresh: trigger }
+    }
+    if now_ns <= entry.sie_until_ns {
+        return EdgeCacheLookup.StaleErrorFallback { entry }
+    }
+    EdgeCacheLookup.Miss
+}
+
+pub fn edge_cache_clear_revalidating(ec: RouteEdgeCache, key: str) {
+    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
+        let _ = m.revalidating.remove(key)
+    })
+}
+
+/// Singleflight leader claim: returns `true` if caller won leadership and should fetch upstream;
+/// returns `false` if another caller is already fetching `key`.
+pub fn edge_cache_try_claim_singleflight(ec: RouteEdgeCache, key: str, now_ns: u64) -> bool {
+    std.sync.Shared.with_mutex<TagIndexState, bool>(ec.meta, |mut m: TagIndexState| -> bool {
+        let existing: u64 = try { m.inflight_keys.get(key.clone())? } catch { NotFound {} => 0u64 }
+        // Guard against stuck entries older than 30s
+        if existing > 0u64 && now_ns < existing + 30_000_000_000u64 {
+            false
+        } else {
+            m.inflight_keys.insert(key.clone(), now_ns)
+            true
+        }
+    })
+}
+
+pub fn edge_cache_release_singleflight(ec: RouteEdgeCache, key: str) {
+    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
+        let _ = m.inflight_keys.remove(key)
+    })
+}
+
+pub fn edge_cache_is_inflight(ec: RouteEdgeCache, key: str) -> bool {
+    std.sync.Shared.with_mutex<TagIndexState, bool>(ec.meta, |mut m: TagIndexState| -> bool {
+        let v: u64 = try { m.inflight_keys.get(key.clone())? } catch { NotFound {} => 0u64 }
+        v > 0u64
+    })
+}
+
+pub fn edge_cache_register_tags(ec: RouteEdgeCache, key: str, raw_tags: str) {
+    let parts: Vec<str> = split_csv(raw_tags)
+    if parts.len() == 0u64 { return }
+    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
+        let limit: u64 = std.num.min<u64>(parts.len(), 64u64)
+        let i: u64 = 0u64
+        while i < limit {
+            let tag: str = parts[i].clone()
+            i += 1u64
+            if tag.len() == 0u64 || tag.len() > 128u64 { continue }
+            let list: Vec<str> = try { m.tags.get(tag.clone())? } catch { NotFound {} => Vec.new() }
+            if !vec_has_str(list.clone(), key.clone()) {
+                list.push(key.clone())
+                m.tags.insert(tag, list)
+            }
+        }
+    })
+}
+
+priv fn vec_has_str(v: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn edge_cache_purge_tags(ec: RouteEdgeCache, tags: Vec<str>) -> u64 {
+    let has_wild: bool = false
+    let ti: u64 = 0u64
+    while ti < tags.len() {
+        if tags[ti] == "*" { has_wild = true; break }
+        ti += 1u64
+    }
+    if has_wild {
+        let cnt: u64 = std.num.max<u64>(ec.store.len(), 1u64)
+        edge_cache_purge_all(ec)
+        let _ = ec.tag_purges.fetch_add(cnt, std.sync.Ordering.Relaxed)
+        return cnt
+    }
+
+    let keys_to_evict: Vec<str> = std.sync.Shared.with_mutex<TagIndexState, Vec<str>>(
+        ec.meta,
+        |mut m: TagIndexState| -> Vec<str> {
+            let out: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < tags.len() {
+                let tag: str = tags[i].clone()
+                i += 1u64
+                let found: Option<Vec<str>> = try { Option.Some(m.tags.get(tag.clone())?) } catch { NotFound {} => Option.None }
+                let _ = m.tags.remove(tag)
+                if found is .Some(ks) {
+                    let ki: u64 = 0u64
+                    while ki < ks.len() {
+                        if !vec_has_str(out.clone(), ks[ki].clone()) {
+                            out.push(ks[ki].clone())
+                        }
+                        ki += 1u64
+                    }
+                }
+            }
+            out
+        },
+    )
+
+    let evicted: u64 = keys_to_evict.len()
+    let ei: u64 = 0u64
+    while ei < evicted {
+        edge_cache_invalidate_key(ec, keys_to_evict[ei].clone())
+        ei += 1u64
+    }
+    if evicted > 0u64 {
+        let _ = ec.tag_purges.fetch_add(evicted, std.sync.Ordering.Relaxed)
+    }
+    evicted
+}
+
+pub fn edge_cache_purge_all(ec: RouteEdgeCache) {
+    ec.store.clear()
+    std.sync.Shared.with_mutex<TagIndexState, ()>(ec.meta, |mut m: TagIndexState| {
+        m.tags = Map.new<str, Vec<str>>()
+        m.revalidating = Map.new<str, bool>()
+    })
+}
+
+pub fn edge_cache_response_ttl_policy(
+    ec: RouteEdgeCache,
+    status: u16,
+    headers: Vec<HeaderPair>,
+) -> Option<CacheTtlPolicy> {
+    if status != 200u16 { return Option.None }
+    if headers_contains(headers.clone(), HDR_SET_COOKIE) { return Option.None }
+    if headers_get(headers.clone(), HDR_CONTENT_TYPE) is .Some(ct) {
+        if starts_with_ci(ct, "text/event-stream") { return Option.None }
+    }
+
+    let max_age: Option<u64> = Option.None
+    let swr_secs: Option<u64> = Option.None
+    let sie_secs: Option<u64> = Option.None
+
+    if headers_get(headers, HDR_CACHE_CONTROL) is .Some(cc) {
+        let parts: Vec<str> = split_csv(cc)
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let d: str = parts[i].clone()
+            i += 1u64
+            if eq_ci(d.clone(), "no-store") || eq_ci(d.clone(), "no-cache") || (!ec.cache_authenticated && eq_ci(d.clone(), "private")) {
+                return Option.None
+            }
+            if parse_cc_directive_u64(d.clone(), "s-maxage=") is .Some(s) {
+                max_age = Option.Some(s)
+            } else if parse_cc_directive_u64(d.clone(), "max-age=") is .Some(s) {
+                if max_age is .None { max_age = Option.Some(s) }
+            } else if parse_cc_directive_u64(d.clone(), "stale-while-revalidate=") is .Some(s) {
+                swr_secs = Option.Some(s)
+            } else if parse_cc_directive_u64(d, "stale-if-error=") is .Some(s) {
+                sie_secs = Option.Some(s)
+            }
+        }
+        if max_age == Option.Some(0u64) { return Option.None }
+    }
+
+    let fresh_ttl_ns: u64 = match max_age {
+        .Some(secs) => std.num.min<u64>(secs * 1_000_000_000u64, ec.default_ttl_ns),
+        .None => ec.default_ttl_ns,
+    }
+    let swr_ttl_ns: u64 = match swr_secs {
+        .Some(secs) => secs * 1_000_000_000u64,
+        .None => ec.default_swr_ns,
+    }
+    let sie_ttl_ns: u64 = match sie_secs {
+        .Some(secs) => secs * 1_000_000_000u64,
+        .None => ec.default_sie_ns,
+    }
+    Option.Some(CacheTtlPolicy { fresh_ttl_ns, swr_ttl_ns, sie_ttl_ns })
+}
+
+priv fn parse_cc_directive_u64(directive: str, prefix: str) -> Option<u64> {
+    let .Some(rest) = strip_prefix_ci(directive, prefix) else { return Option.None }
+    let t: str = trim_ascii(rest)
+    let s: u64 = 0u64
+    let e: u64 = t.len()
+    if e > s && t.byte(s) == 34u8 { s += 1u64 }
+    if e > s && t.byte(e - 1u64) == 34u8 { e -= 1u64 }
+    parse_u64_slice(t, s, e)
+}
+
+pub fn is_compressible_content_type(ct: str) -> bool {
+    if ct.len() == 0u64 { return false }
+    if starts_with_ci(ct.clone(), "text/event-stream") { return false }
+    starts_with_ci(ct.clone(), "text/")
+        || starts_with_ci(ct.clone(), "application/json")
+        || starts_with_ci(ct.clone(), "application/javascript")
+        || starts_with_ci(ct.clone(), "application/xml")
+        || starts_with_ci(ct.clone(), "application/xhtml+xml")
+        || starts_with_ci(ct, "image/svg+xml")
+}
+
+pub fn negotiate_encoding(accept_encoding: Option<str>) -> ClientEncoding {
+    let .Some(val) = accept_encoding else { return ClientEncoding.Identity }
+    let accepts_zstd: bool = false
+    let accepts_gzip: bool = false
+    let parts: Vec<str> = split_csv(val)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = parts[i].clone()
+        i += 1u64
+        let segs: Vec<str> = split_byte(p, 59u8)
+        if segs.len() == 0u64 { continue }
+        let enc: str = trim_ascii(segs[0u64].clone())
+        let zero_q: bool = false
+        let j: u64 = 1u64
+        while j < segs.len() {
+            let qp: str = trim_ascii(segs[j].clone())
+            if qp == "q=0" || qp == "q=0.0" || qp == "q=0.00" || qp == "q=0.000" {
+                zero_q = true
+                break
+            }
+            j += 1u64
+        }
+        if zero_q { continue }
+        if eq_ci(enc.clone(), "zstd") { accepts_zstd = true }
+        else if eq_ci(enc, "gzip") { accepts_gzip = true }
+    }
+    if accepts_zstd { ClientEncoding.Zstd }
+    else if accepts_gzip { ClientEncoding.Gzip }
+    else { ClientEncoding.Identity }
+}
+
+pub fn compress_zstd_bytes(raw: [u8]) -> Option<Vec<u8>> {
+    let z: Vec<u8> = std.compress.zstd.compress(raw)
+    if z.len() < raw.len() { Option.Some(move z) } else { Option.None }
+}
+
+pub fn compress_gzip_bytes(raw: [u8]) -> Option<Vec<u8>> {
+    let g: Vec<u8> = std.compress.gzip.compress_level(raw, 1u8)
+    if g.len() < raw.len() { Option.Some(move g) } else { Option.None }
+}
+
+pub fn compress_buffered_body(body: [u8], enc: ClientEncoding) -> Option<(Vec<u8>, str)> {
+    if body.len() < COMPRESS_MIN_BYTES || enc == ClientEncoding.Identity {
+        return Option.None
+    }
+    match enc {
+        ClientEncoding.Zstd => match compress_zstd_bytes(body) {
+            .Some(b) => Option.Some((move b, "zstd")),
+            .None => Option.None,
+        },
+        ClientEncoding.Gzip => match compress_gzip_bytes(body) {
+            .Some(b) => Option.Some((move b, "gzip")),
+            .None => Option.None,
+        },
+        ClientEncoding.Identity => Option.None,
+    }
+}
+
+pub fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let norm_etag: str = strip_prefix_str(trim_ascii(etag.clone()), "W/") ?? trim_ascii(etag)
+    let parts: Vec<str> = split_csv(if_none_match)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = parts[i].clone()
+        i += 1u64
+        if p == "*" { return true }
+        let norm_p: str = strip_prefix_str(p.clone(), "W/") ?? p
+        if norm_p == norm_etag { return true }
+    }
+    false
+}
+
+pub fn build_cached_http_response(
+    entry: CachedResponse,
+    encoding: ClientEncoding,
+    if_none_match: Option<str>,
+    head_only: bool,
+    request_id_header: str,
+    request_id: str,
+    cache_status: str,
+) -> UpstreamResponse {
+    if if_none_match is .Some(inm) {
+        if entry.etag is .Some(et) {
+            if etag_matches(inm, et.clone()) {
+                let hdrs: Vec<HeaderPair> = Vec.new()
+                headers_set(mut hdrs, HDR_ETAG, et)
+                headers_set(mut hdrs, request_id_header, request_id)
+                headers_set(mut hdrs, HDR_X_GATEWAY_CACHE, cache_status)
+                if entry.compressible {
+                    headers_set(mut hdrs, HDR_VARY, "Accept-Encoding")
+                }
+                return UpstreamResponse { status: 304u16, headers: hdrs, body: Vec.new() }
+            }
+        }
+    }
+
+    let hdrs: Vec<HeaderPair> = entry.base_headers.clone()
+    let (chosen_body, content_enc): (Vec<u8>, Option<str>) = match encoding {
+        ClientEncoding.Zstd => match entry.zstd_body.clone() {
+            .Some(z) => (move z, Option.Some("zstd")),
+            .None => (entry.body.clone(), Option.None),
+        },
+        ClientEncoding.Gzip => match entry.gzip_body.clone() {
+            .Some(g) => (move g, Option.Some("gzip")),
+            .None => (entry.body.clone(), Option.None),
+        },
+        ClientEncoding.Identity => (entry.body.clone(), Option.None),
+    }
+
+    if content_enc is .Some(ce) {
+        headers_set(mut hdrs, HDR_CONTENT_ENCODING, ce)
+    }
+    headers_set(mut hdrs, HDR_CONTENT_LENGTH, "${chosen_body.len()}")
+    headers_set(mut hdrs, request_id_header, request_id)
+    headers_set(mut hdrs, HDR_X_GATEWAY_CACHE, cache_status)
+
+    let out_body: Vec<u8> = if head_only { Vec.new() } else { move chosen_body }
+    UpstreamResponse { status: entry.status, headers: hdrs, body: move out_body }
+}

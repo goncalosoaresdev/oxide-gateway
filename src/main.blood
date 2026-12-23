@@ -1,0 +1,69 @@
+namespace oxide_gateway
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let cli: CliOptions = parse_cli()
+        if cli.exit_immediately {
+            return cli.exit_code
+        }
+
+        if cli.pgo_train {
+            return run_pgo_training()
+        }
+
+        let cfg: GatewayConfig = try {
+            load_config_file(cli.config_path.clone())?
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("Configuration error: $message")
+                return 1u8
+            },
+        }
+
+        if cli.listen_override is .Some(ls) {
+            match parse_socket_addr_v4(ls.clone()) {
+                .Some((addr, port)) => {
+                    cfg.server.listen = ls
+                    cfg.server.listen_addr = addr
+                    cfg.server.listen_port = port
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("Invalid --listen address '$ls'")
+                    return 2u8
+                },
+            }
+        }
+        if cli.admin_listen_override is .Some(al) {
+            cfg.server.admin_listen = al
+        }
+        if cli.thread_per_core_override is .Some(tpc) {
+            cfg.server.thread_per_core = tpc
+        }
+
+        let _ = try {
+            validate_config(cfg.clone())?
+            ()
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("Configuration error: $message")
+                return 1u8
+            },
+        }
+
+        if cli.check_config {
+            let _ = std.sys.Stdio.write_out(
+                "Configuration '${cli.config_path}' is valid (${cfg.upstreams.len()} upstreams, ${cfg.auth.len()} auth policies, ${cfg.routes.len()} routes).\n"
+            ) ?? ()
+            return 0u8
+        }
+
+        let container_cpus: u64 = detect_container_cpus()
+        let worker_threads: u64 = std.num.max<u64>(cli.threads_override ?? container_cpus, 1u64)
+        log_info(
+            cli.log_format_json,
+            "Configured cgroup-aware Blood worker topology | container_cpus=$container_cpus | workers=$worker_threads | thread_per_core=${cfg.server.thread_per_core}",
+        )
+
+        serve_gateway(cfg, Option.Some(cli.config_path), worker_threads, cli.log_format_json)
+    }
+}

@@ -1,0 +1,1062 @@
+namespace oxide_gateway
+
+pub struct ConfigError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpstreamProtocol {
+    Http1,
+    H2c,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JwtMode {
+    Standalone,
+    Prefilter,
+}
+
+pub struct TlsConfig {
+    pub cert_file: str,
+    pub key_file: str,
+}
+
+pub struct CorsConfig {
+    pub allow_origins: Vec<str>,
+    pub allow_methods: Vec<str>,
+    pub allow_headers: Vec<str>,
+    pub expose_headers: Vec<str>,
+    pub allow_credentials: bool,
+    pub max_age_secs: u64,
+}
+
+pub struct ServerConfig {
+    pub listen: str,
+    pub listen_addr: u32,
+    pub listen_port: u16,
+    pub admin_listen: str,
+    pub service_name: str,
+    pub max_connections: u64,
+    pub max_body_bytes: u64,
+    pub header_read_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub drain_timeout_secs: u64,
+    pub request_id_header: str,
+    pub trust_forwarded_headers: bool,
+    pub expose_healthz: bool,
+    pub expose_stats_on_main: bool,
+    pub tls: Option<TlsConfig>,
+    pub thread_per_core: bool,
+    pub propagate_deadline: bool,
+}
+
+pub struct HealthCheckConfig {
+    pub path: str,
+    pub interval_secs: u64,
+    pub timeout_ms: u64,
+    pub unhealthy_threshold: u32,
+    pub healthy_threshold: u32,
+    pub oxide_stats_path: Option<str>,
+    pub oxide_admin_port: Option<u16>,
+}
+
+pub struct CircuitBreakerConfig {
+    pub enabled: bool,
+    pub failure_threshold: u32,
+    pub open_duration_secs: u64,
+}
+
+pub struct UpstreamConfig {
+    pub name: str,
+    pub servers: Vec<str>,
+    pub protocol: UpstreamProtocol,
+    pub connect_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub pool_idle_timeout_secs: u64,
+    pub pool_max_idle_per_host: u64,
+    pub h2c_connections: u64,
+    pub h2c_stream_window_kb: u32,
+    pub h2c_conn_window_kb: u32,
+    pub dns_refresh_secs: u64,
+    pub overload_in_flight_per_worker: Option<f64>,
+    pub retries: u64,
+    pub hedge_after_ms: Option<u64>,
+    pub prewarm_h2c: bool,
+    pub health_check: Option<HealthCheckConfig>,
+    pub circuit_breaker: CircuitBreakerConfig,
+}
+
+pub struct HmacSignatureConfig {
+    pub header: str,
+    pub timestamp_header: str,
+    pub secret: str,
+    pub signed_headers: Vec<str>,
+}
+
+pub struct JwtAuthConfig {
+    pub mode: JwtMode,
+    pub algorithm: str,
+    pub secret: Option<str>,
+    pub public_key_pem: Option<str>,
+    pub public_key_file: Option<str>,
+    pub jwks_url: Option<str>,
+    pub jwks_refresh_secs: u64,
+    pub header: str,
+    pub scheme: str,
+    pub issuers: Vec<str>,
+    pub audiences: Vec<str>,
+    pub leeway_secs: u64,
+    pub cache_header_value: str,
+    pub claim_headers: Vec<(str, str)>,
+}
+
+pub struct RedisAuthConfig {
+    pub url: str,
+    pub key_template: str,
+    pub timeout_ms: u64,
+    pub json_headers: Vec<(str, str)>,
+    pub cache_header_value: str,
+    pub write_through: bool,
+    pub write_ttl_secs: u64,
+    pub invalidation_channel: Option<str>,
+    pub token_header: str,
+}
+
+pub struct AuthPolicyConfig {
+    pub name: str,
+    pub upstream: Option<str>,
+    pub path: Option<str>,
+    pub method: str,
+    pub timeout_ms: u64,
+    pub forward_headers: Vec<str>,
+    pub original_uri_header: Option<str>,
+    pub cache_key_headers: Vec<str>,
+    pub cache_ttl_secs: u64,
+    pub respect_cache_control: bool,
+    pub cache_max_entries: u64,
+    pub gateway_cache_hit_value: str,
+    pub copy_response_headers: Vec<(str, str)>,
+    pub expose_response_headers: Vec<(str, str)>,
+    pub static_inject_headers: Vec<(str, str)>,
+    pub strip_request_headers: Vec<str>,
+    pub hmac_signature: Option<HmacSignatureConfig>,
+    pub passthrough_error_body: bool,
+    pub jwt: Option<JwtAuthConfig>,
+    pub redis: Option<RedisAuthConfig>,
+}
+
+pub struct RouteCacheConfig {
+    pub ttl_secs: u64,
+    pub max_entries: u64,
+    pub max_body_bytes: u64,
+    pub cache_authenticated: bool,
+    pub vary_headers: Vec<str>,
+    pub compress: bool,
+    pub stale_while_revalidate_secs: u64,
+    pub stale_if_error_secs: u64,
+}
+
+pub struct RateLimitConfig {
+    pub requests_per_sec: f64,
+    pub burst: u32,
+    pub key: str,
+    pub max_keys: u64,
+}
+
+pub struct RouteConfig {
+    pub name: Option<str>,
+    pub exact: Option<str>,
+    pub prefix: Option<str>,
+    pub methods: Vec<str>,
+    pub upstream: str,
+    pub auth: Option<str>,
+    pub strip_prefix: Option<str>,
+    pub timeout_ms: Option<u64>,
+    pub hedge_after_ms: Option<u64>,
+    pub buffer_response_bytes: Option<u64>,
+    pub compress: bool,
+    pub rate_limit: Option<RateLimitConfig>,
+    pub cache: Option<RouteCacheConfig>,
+    pub cors: Option<CorsConfig>,
+    pub add_request_headers: Vec<(str, str)>,
+    pub add_response_headers: Vec<(str, str)>,
+}
+
+pub struct GatewayConfig {
+    pub server: ServerConfig,
+    pub cors: Option<CorsConfig>,
+    pub upstreams: Vec<UpstreamConfig>,
+    pub auth: Vec<AuthPolicyConfig>,
+    pub routes: Vec<RouteConfig>,
+}
+
+/// Captures all UTF-8 environment variables once on the main thread so background
+/// workers (e.g. `POST /_oxide/reload` and `SIGHUP`) can expand `${VAR}` safely without
+/// touching the non-shareable `getenv` C runtime.
+pub fn snapshot_process_env() -> Map<str, str> needs { std.sys.Env } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let m: Map<str, str> = Map.with_capacity<str, str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let k: str = std.text.from_utf8_lossy(entries[i].key.view_of())
+        let v: str = std.text.from_utf8_lossy(entries[i].value.view_of())
+        m.insert(k, v)
+        i += 1u64
+    }
+    m
+}
+
+/// Expands `${VAR}` and `${VAR:-default}` placeholders using an explicit environment map.
+pub fn expand_env_str_with_map(input: str, env_map: Map<str, str>) -> str fails { ConfigError } {
+    if !contains_str(input, "$${") {
+        return input.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n: u64 = input.len()
+    while pos < n {
+        if find_str_from(input, "$${", pos) is .Some(start) {
+            if start > pos {
+                out.push_str(input[pos..start])
+            }
+            let after: u64 = start + 2u64
+            let .Some(end) = find_byte_from(input, 125u8, after) else {
+                fail ConfigError { message: "Unclosed environment variable placeholder in '$input'" }
+            }
+            let expr: str = input[after..end]
+            if find_str_from(expr, ":-", 0u64) is .Some(sep) {
+                let var_name: str = expr[0u64..sep]
+                let def_val: str = expr[(sep + 2u64)..expr.len()]
+                let got: Option<str> = try { Option.Some(env_map.get(var_name.clone())?) } catch { _ => Option.None }
+                match got {
+                    .Some(v) => {
+                        if v.len() > 0u64 {
+                            out.push_str(v)
+                        } else {
+                            out.push_str(def_val)
+                        }
+                    },
+                    .None => out.push_str(def_val),
+                }
+            } else {
+                let got: Option<str> = try { Option.Some(env_map.get(expr.clone())?) } catch { _ => Option.None }
+                match got {
+                    .Some(v) => out.push_str(v),
+                    .None => fail ConfigError {
+                        message: "Required environment variable '$expr' is not set",
+                    },
+                }
+            }
+            pos = end + 1u64
+        } else {
+            out.push_str(input[pos..n])
+            break
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Expands `${VAR}` and `${VAR:-default}` placeholders in configuration strings.
+pub fn expand_env_str(input: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    if !contains_str(input, "$${") {
+        return input.clone()
+    }
+    expand_env_str_with_map(input, snapshot_process_env())?
+}
+
+priv fn expand_toml_value_with_env(v: toml.Value, env_map: Map<str, str>) -> toml.Value from {} fails { ConfigError } {
+    match v {
+        toml.Value.Str { v: s } => toml.Value.Str { v: expand_env_str_with_map(s, env_map)? },
+        toml.Value.Array { items } => {
+            let out: Vec<toml.Value> = Vec.with_capacity<toml.Value>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(expand_toml_value_with_env(items[i].clone(), env_map)?)
+                i += 1u64
+            }
+            toml.Value.Array { items: out }
+        },
+        toml.Value.Table { entries } => {
+            let out: Vec<toml.Entry> = Vec.with_capacity<toml.Entry>(entries.len())
+            let i: u64 = 0u64
+            while i < entries.len() {
+                out.push(toml.Entry {
+                    key: entries[i].key.clone(),
+                    value: expand_toml_value_with_env(entries[i].value.clone(), env_map)?,
+                })
+                i += 1u64
+            }
+            toml.Value.Table { entries: out }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn tbl_get_u64(t: toml.Value, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Int { v }) => {
+            if v < 0i64 {
+                fail ConfigError { message: "Expected non-negative integer for '$key'" }
+            }
+            v.to_u64()
+        },
+        .Some(_) => fail ConfigError { message: "Expected integer for '$key'" },
+        .None => fallback,
+    }
+}
+
+priv fn tbl_get_opt_u64(t: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Int { v }) => {
+            if v < 0i64 {
+                fail ConfigError { message: "Expected non-negative integer for '$key'" }
+            }
+            Option.Some(v.to_u64())
+        },
+        .Some(_) => fail ConfigError { message: "Expected integer for '$key'" },
+        .None => Option.None,
+    }
+}
+
+priv fn tbl_get_opt_f64(t: toml.Value, key: str) -> Option<f64> fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Float { v }) => Option.Some(v),
+        .Some(toml.Value.Int { v }) => Option.Some(v.to_f64()),
+        .Some(_) => fail ConfigError { message: "Expected number for '$key'" },
+        .None => Option.None,
+    }
+}
+
+priv fn tbl_get_str(t: toml.Value, key: str, fallback: str) -> str fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Str { v }) => v,
+        .Some(_) => fail ConfigError { message: "Expected string for '$key'" },
+        .None => fallback,
+    }
+}
+
+priv fn tbl_get_opt_str(t: toml.Value, key: str) -> Option<str> fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Str { v }) => Option.Some(v),
+        .Some(_) => fail ConfigError { message: "Expected string for '$key'" },
+        .None => Option.None,
+    }
+}
+
+priv fn tbl_get_bool(t: toml.Value, key: str, fallback: bool) -> bool fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Bool { v }) => v,
+        .Some(_) => fail ConfigError { message: "Expected boolean for '$key'" },
+        .None => fallback,
+    }
+}
+
+priv fn tbl_get_str_array(t: toml.Value, key: str, fallback: Vec<str>) -> Vec<str> fails { ConfigError } {
+    match t.get(key.clone()) {
+        .Some(toml.Value.Array { items }) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is toml.Value.Str { v } {
+                    out.push(v.clone())
+                } else {
+                    fail ConfigError { message: "Expected array of strings for '$key'" }
+                }
+                i += 1u64
+            }
+            out
+        },
+        .Some(_) => fail ConfigError { message: "Expected array of strings for '$key'" },
+        .None => fallback,
+    }
+}
+
+priv fn tbl_get_str_map(t: toml.Value, key: str) -> Vec<(str, str)> fails { ConfigError } {
+    let out: Vec<(str, str)> = Vec.new()
+    match t.get(key.clone()) {
+        .Some(toml.Value.Table { entries }) => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].value is toml.Value.Str { v } {
+                    out.push((entries[i].key.clone(), v.clone()))
+                } else {
+                    fail ConfigError { message: "Expected string value for '$key.${entries[i].key}'" }
+                }
+                i += 1u64
+            }
+            out
+        },
+        .Some(_) => fail ConfigError { message: "Expected table for '$key'" },
+        .None => out,
+    }
+}
+
+priv fn default_cors_methods() -> Vec<str> {
+    ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+}
+
+priv fn default_cors_headers() -> Vec<str> {
+    ["Authorization", "Content-Type", "X-Request-Id", "X-Tenant-Id", "X-Workspace-Id"]
+}
+
+priv fn default_cors_expose() -> Vec<str> {
+    ["X-Request-Id", "X-Auth-Cache", "X-Gateway-Cache"]
+}
+
+priv fn parse_cors_table(t: toml.Value) -> CorsConfig fails { ConfigError } {
+    let allow_origins: Vec<str> = tbl_get_str_array(t.clone(), "allow_origins", Vec.new())?
+    let allow_methods: Vec<str> = tbl_get_str_array(t.clone(), "allow_methods", default_cors_methods())?
+    let allow_headers: Vec<str> = tbl_get_str_array(t.clone(), "allow_headers", default_cors_headers())?
+    let expose_headers: Vec<str> = tbl_get_str_array(t.clone(), "expose_headers", default_cors_expose())?
+    let allow_credentials: bool = tbl_get_bool(t.clone(), "allow_credentials", false)?
+    let max_age_secs: u64 = tbl_get_u64(t, "max_age_secs", 86400u64)?
+    CorsConfig {
+        allow_origins,
+        allow_methods,
+        allow_headers,
+        expose_headers,
+        allow_credentials,
+        max_age_secs,
+    }
+}
+
+priv fn parse_server_config(doc: toml.Value) -> ServerConfig fails { ConfigError } {
+    let srv: toml.Value = doc.get_table("server") ?? toml.Value.Table { entries: Vec.new() }
+    let listen: str = tbl_get_str(srv.clone(), "listen", "0.0.0.0:8080")?
+    let .Some((listen_addr, listen_port)) = parse_socket_addr_v4(listen.clone()) else {
+        fail ConfigError { message: "Invalid server.listen '$listen'" }
+    }
+    let tls: Option<TlsConfig> = match srv.get_table("tls") {
+        .Some(tt) => Option.Some(TlsConfig {
+            cert_file: tbl_get_str(tt.clone(), "cert_file", "")?,
+            key_file: tbl_get_str(tt, "key_file", "")?,
+        }),
+        .None => Option.None,
+    }
+    ServerConfig {
+        listen,
+        listen_addr,
+        listen_port,
+        admin_listen: tbl_get_str(srv.clone(), "admin_listen", "127.0.0.1:9090")?,
+        service_name: tbl_get_str(srv.clone(), "service_name", "oxide-gateway")?,
+        max_connections: tbl_get_u64(srv.clone(), "max_connections", 8192u64)?,
+        max_body_bytes: tbl_get_u64(srv.clone(), "max_body_bytes", 10u64 * 1024u64 * 1024u64)?,
+        header_read_timeout_secs: tbl_get_u64(srv.clone(), "header_read_timeout_secs", 10u64)?,
+        request_timeout_secs: tbl_get_u64(srv.clone(), "request_timeout_secs", 30u64)?,
+        drain_timeout_secs: tbl_get_u64(srv.clone(), "drain_timeout_secs", 25u64)?,
+        request_id_header: tbl_get_str(srv.clone(), "request_id_header", "x-request-id")?,
+        trust_forwarded_headers: tbl_get_bool(srv.clone(), "trust_forwarded_headers", true)?,
+        expose_healthz: tbl_get_bool(srv.clone(), "expose_healthz", true)?,
+        expose_stats_on_main: tbl_get_bool(srv.clone(), "expose_stats_on_main", false)?,
+        tls,
+        thread_per_core: tbl_get_bool(srv.clone(), "thread_per_core", true)?,
+        propagate_deadline: tbl_get_bool(srv, "propagate_deadline", true)?,
+    }
+}
+
+priv fn parse_upstreams(doc: toml.Value) -> Vec<UpstreamConfig> fails { ConfigError } {
+    let out: Vec<UpstreamConfig> = Vec.new()
+    let .Some(toml.Value.Table { entries }) = doc.get_table("upstreams") else {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].key.clone()
+        let ut: toml.Value = entries[i].value.clone()
+        if !(ut is toml.Value.Table { .. }) {
+            fail ConfigError { message: "Upstream '$name' must be a table" }
+        }
+        let servers: Vec<str> = tbl_get_str_array(ut.clone(), "servers", Vec.new())?
+        let proto_s: str = tbl_get_str(ut.clone(), "protocol", "http1")?
+        let protocol: UpstreamProtocol = if eq_ci(proto_s, "h2c") {
+            UpstreamProtocol.H2c
+        } else if eq_ci(proto_s, "http1") {
+            UpstreamProtocol.Http1
+        } else {
+            fail ConfigError { message: "Upstream '$name' has invalid protocol '$proto_s'" }
+        }
+        let health_check: Option<HealthCheckConfig> = match ut.get_table("health_check") {
+            .Some(hc) => {
+                let admin_port: Option<u16> = match tbl_get_opt_u64(hc.clone(), "oxide_admin_port")? {
+                    .Some(p) => {
+                        if p > 65535u64 {
+                            fail ConfigError { message: "Upstream '$name' invalid oxide_admin_port" }
+                        }
+                        Option.Some(p.to_u16())
+                    },
+                    .None => Option.None,
+                }
+                Option.Some(HealthCheckConfig {
+                    path: tbl_get_str(hc.clone(), "path", "/healthz")?,
+                    interval_secs: tbl_get_u64(hc.clone(), "interval_secs", 5u64)?,
+                    timeout_ms: tbl_get_u64(hc.clone(), "timeout_ms", 1000u64)?,
+                    unhealthy_threshold: tbl_get_u64(hc.clone(), "unhealthy_threshold", 2u64)?.to_u32(),
+                    healthy_threshold: tbl_get_u64(hc.clone(), "healthy_threshold", 1u64)?.to_u32(),
+                    oxide_stats_path: tbl_get_opt_str(hc, "oxide_stats_path")?,
+                    oxide_admin_port: admin_port,
+                })
+            },
+            .None => Option.None,
+        }
+        let circuit_breaker: CircuitBreakerConfig = match ut.get_table("circuit_breaker") {
+            .Some(cb) => CircuitBreakerConfig {
+                enabled: tbl_get_bool(cb.clone(), "enabled", false)?,
+                failure_threshold: tbl_get_u64(cb.clone(), "failure_threshold", 5u64)?.to_u32(),
+                open_duration_secs: tbl_get_u64(cb, "open_duration_secs", 15u64)?,
+            },
+            .None => CircuitBreakerConfig {
+                enabled: false,
+                failure_threshold: 5u32,
+                open_duration_secs: 15u64,
+            },
+        }
+        out.push(UpstreamConfig {
+            name,
+            servers,
+            protocol,
+            connect_timeout_ms: tbl_get_u64(ut.clone(), "connect_timeout_ms", 2000u64)?,
+            request_timeout_ms: tbl_get_u64(ut.clone(), "request_timeout_ms", 30_000u64)?,
+            pool_idle_timeout_secs: tbl_get_u64(ut.clone(), "pool_idle_timeout_secs", 60u64)?,
+            pool_max_idle_per_host: tbl_get_u64(ut.clone(), "pool_max_idle_per_host", 64u64)?,
+            h2c_connections: tbl_get_u64(ut.clone(), "h2c_connections", 2u64)?,
+            h2c_stream_window_kb: tbl_get_u64(ut.clone(), "h2c_stream_window_kb", 1024u64)?.to_u32(),
+            h2c_conn_window_kb: tbl_get_u64(ut.clone(), "h2c_conn_window_kb", 4096u64)?.to_u32(),
+            dns_refresh_secs: tbl_get_u64(ut.clone(), "dns_refresh_secs", 0u64)?,
+            overload_in_flight_per_worker: tbl_get_opt_f64(ut.clone(), "overload_in_flight_per_worker")?,
+            retries: tbl_get_u64(ut.clone(), "retries", 0u64)?,
+            hedge_after_ms: tbl_get_opt_u64(ut.clone(), "hedge_after_ms")?,
+            prewarm_h2c: tbl_get_bool(ut, "prewarm_h2c", true)?,
+            health_check,
+            circuit_breaker,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_auth_policies(doc: toml.Value) -> Vec<AuthPolicyConfig> fails { ConfigError } {
+    let out: Vec<AuthPolicyConfig> = Vec.new()
+    let .Some(toml.Value.Table { entries }) = doc.get_table("auth") else {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].key.clone()
+        let at: toml.Value = entries[i].value.clone()
+        if !(at is toml.Value.Table { .. }) {
+            fail ConfigError { message: "Auth policy '$name' must be a table" }
+        }
+        let orig_uri_hdr: Option<str> = match at.get("original_uri_header") {
+            .Some(toml.Value.Str { v }) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+            .Some(_) => fail ConfigError { message: "Auth policy '$name' original_uri_header must be string" },
+            .None => Option.Some("x-original-uri"),
+        }
+        let hmac_sig: Option<HmacSignatureConfig> = match at.get_table("hmac_signature") {
+            .Some(hm) => Option.Some(HmacSignatureConfig {
+                header: tbl_get_str(hm.clone(), "header", "x-gateway-signature")?,
+                timestamp_header: tbl_get_str(hm.clone(), "timestamp_header", "x-gateway-timestamp")?,
+                secret: tbl_get_str(hm.clone(), "secret", "")?,
+                signed_headers: tbl_get_str_array(hm, "signed_headers", Vec.new())?,
+            }),
+            .None => Option.None,
+        }
+        let jwt_cfg: Option<JwtAuthConfig> = match at.get_table("jwt") {
+            .Some(jt) => {
+                let mode_s: str = tbl_get_str(jt.clone(), "mode", "standalone")?
+                let mode: JwtMode = if eq_ci(mode_s, "standalone") {
+                    JwtMode.Standalone
+                } else if eq_ci(mode_s, "prefilter") {
+                    JwtMode.Prefilter
+                } else {
+                    fail ConfigError { message: "Auth policy '$name' invalid jwt.mode '$mode_s'" }
+                }
+                Option.Some(JwtAuthConfig {
+                    mode,
+                    algorithm: tbl_get_str(jt.clone(), "algorithm", "HS256")?,
+                    secret: tbl_get_opt_str(jt.clone(), "secret")?,
+                    public_key_pem: tbl_get_opt_str(jt.clone(), "public_key_pem")?,
+                    public_key_file: tbl_get_opt_str(jt.clone(), "public_key_file")?,
+                    jwks_url: tbl_get_opt_str(jt.clone(), "jwks_url")?,
+                    jwks_refresh_secs: tbl_get_u64(jt.clone(), "jwks_refresh_secs", 300u64)?,
+                    header: tbl_get_str(jt.clone(), "header", "authorization")?,
+                    scheme: tbl_get_str(jt.clone(), "scheme", "Bearer")?,
+                    issuers: tbl_get_str_array(jt.clone(), "issuers", Vec.new())?,
+                    audiences: tbl_get_str_array(jt.clone(), "audiences", Vec.new())?,
+                    leeway_secs: tbl_get_u64(jt.clone(), "leeway_secs", 30u64)?,
+                    cache_header_value: tbl_get_str(jt.clone(), "cache_header_value", "JWT-LOCAL")?,
+                    claim_headers: tbl_get_str_map(jt, "claim_headers")?,
+                })
+            },
+            .None => Option.None,
+        }
+        let redis_cfg: Option<RedisAuthConfig> = match at.get_table("redis") {
+            .Some(rt) => Option.Some(RedisAuthConfig {
+                url: tbl_get_str(rt.clone(), "url", "")?,
+                key_template: tbl_get_str(rt.clone(), "key_template", "")?,
+                timeout_ms: tbl_get_u64(rt.clone(), "timeout_ms", 150u64)?,
+                json_headers: tbl_get_str_map(rt.clone(), "json_headers")?,
+                cache_header_value: tbl_get_str(rt.clone(), "cache_header_value", "REDIS-HIT")?,
+                write_through: tbl_get_bool(rt.clone(), "write_through", false)?,
+                write_ttl_secs: tbl_get_u64(rt.clone(), "write_ttl_secs", 60u64)?,
+                invalidation_channel: tbl_get_opt_str(rt.clone(), "invalidation_channel")?,
+                token_header: tbl_get_str(rt, "token_header", "authorization")?,
+            }),
+            .None => Option.None,
+        }
+        out.push(AuthPolicyConfig {
+            name,
+            upstream: tbl_get_opt_str(at.clone(), "upstream")?,
+            path: tbl_get_opt_str(at.clone(), "path")?,
+            method: tbl_get_str(at.clone(), "method", "GET")?,
+            timeout_ms: tbl_get_u64(at.clone(), "timeout_ms", 2000u64)?,
+            forward_headers: tbl_get_str_array(at.clone(), "forward_headers", Vec.new())?,
+            original_uri_header: orig_uri_hdr,
+            cache_key_headers: tbl_get_str_array(at.clone(), "cache_key_headers", Vec.new())?,
+            cache_ttl_secs: tbl_get_u64(at.clone(), "cache_ttl_secs", 0u64)?,
+            respect_cache_control: tbl_get_bool(at.clone(), "respect_cache_control", true)?,
+            cache_max_entries: tbl_get_u64(at.clone(), "cache_max_entries", 50_000u64)?,
+            gateway_cache_hit_value: tbl_get_str(at.clone(), "gateway_cache_hit_value", "GATEWAY-HIT")?,
+            copy_response_headers: tbl_get_str_map(at.clone(), "copy_response_headers")?,
+            expose_response_headers: tbl_get_str_map(at.clone(), "expose_response_headers")?,
+            static_inject_headers: tbl_get_str_map(at.clone(), "static_inject_headers")?,
+            strip_request_headers: tbl_get_str_array(at.clone(), "strip_request_headers", Vec.new())?,
+            hmac_signature: hmac_sig,
+            passthrough_error_body: tbl_get_bool(at, "passthrough_error_body", true)?,
+            jwt: jwt_cfg,
+            redis: redis_cfg,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_routes(doc: toml.Value) -> Vec<RouteConfig> fails { ConfigError } {
+    let out: Vec<RouteConfig> = Vec.new()
+    let .Some(items) = doc.get_array("routes") else {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let rt: toml.Value = items[i].clone()
+        if !(rt is toml.Value.Table { .. }) {
+            fail ConfigError { message: "Route #$i must be a table" }
+        }
+        let rate_limit: Option<RateLimitConfig> = match rt.get_table("rate_limit") {
+            .Some(rlt) => {
+                let rps: f64 = tbl_get_opt_f64(rlt.clone(), "requests_per_sec")? ?? 0.0
+                let burst: u32 = tbl_get_u64(rlt.clone(), "burst", 0u64)?.to_u32()
+                Option.Some(RateLimitConfig {
+                    requests_per_sec: rps,
+                    burst,
+                    key: tbl_get_str(rlt.clone(), "key", "ip")?,
+                    max_keys: tbl_get_u64(rlt, "max_keys", 100_000u64)?,
+                })
+            },
+            .None => Option.None,
+        }
+        let cache: Option<RouteCacheConfig> = match rt.get_table("cache") {
+            .Some(ct) => Option.Some(RouteCacheConfig {
+                ttl_secs: tbl_get_u64(ct.clone(), "ttl_secs", 15u64)?,
+                max_entries: tbl_get_u64(ct.clone(), "max_entries", 10_000u64)?,
+                max_body_bytes: tbl_get_u64(ct.clone(), "max_body_bytes", 1024u64 * 1024u64)?,
+                cache_authenticated: tbl_get_bool(ct.clone(), "cache_authenticated", false)?,
+                vary_headers: tbl_get_str_array(ct.clone(), "vary_headers", Vec.new())?,
+                compress: tbl_get_bool(ct.clone(), "compress", true)?,
+                stale_while_revalidate_secs: tbl_get_u64(ct.clone(), "stale_while_revalidate_secs", 0u64)?,
+                stale_if_error_secs: tbl_get_u64(ct, "stale_if_error_secs", 0u64)?,
+            }),
+            .None => Option.None,
+        }
+        let cors: Option<CorsConfig> = match rt.get_table("cors") {
+            .Some(ct) => Option.Some(parse_cors_table(ct)?),
+            .None => Option.None,
+        }
+        let upstream: str = tbl_get_str(rt.clone(), "upstream", "")?
+        out.push(RouteConfig {
+            name: tbl_get_opt_str(rt.clone(), "name")?,
+            exact: tbl_get_opt_str(rt.clone(), "exact")?,
+            prefix: tbl_get_opt_str(rt.clone(), "prefix")?,
+            methods: tbl_get_str_array(rt.clone(), "methods", Vec.new())?,
+            upstream,
+            auth: tbl_get_opt_str(rt.clone(), "auth")?,
+            strip_prefix: tbl_get_opt_str(rt.clone(), "strip_prefix")?,
+            timeout_ms: tbl_get_opt_u64(rt.clone(), "timeout_ms")?,
+            hedge_after_ms: tbl_get_opt_u64(rt.clone(), "hedge_after_ms")?,
+            buffer_response_bytes: tbl_get_opt_u64(rt.clone(), "buffer_response_bytes")?,
+            compress: tbl_get_bool(rt.clone(), "compress", false)?,
+            rate_limit,
+            cache,
+            cors,
+            add_request_headers: tbl_get_str_map(rt.clone(), "add_request_headers")?,
+            add_response_headers: tbl_get_str_map(rt, "add_response_headers")?,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn load_config_file_with_env(path: str, env_map: Map<str, str>) -> GatewayConfig needs { std.sys.Fs } fails { ConfigError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "Failed to read gateway config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "Gateway config '$path' is not valid UTF-8" },
+    }
+    parse_config_toml_with_env(raw, env_map)?
+}
+
+pub fn load_config_file(path: str) -> GatewayConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    load_config_file_with_env(path, snapshot_process_env())?
+}
+
+pub fn parse_config_toml_with_env(raw: str, env_map: Map<str, str>) -> GatewayConfig fails { ConfigError } {
+    let parsed: toml.Value = try {
+        toml.parse(raw)?
+    } catch {
+        err => fail ConfigError {
+            message: "Failed to parse gateway TOML at line ${err.line}, col ${err.col}: ${err.msg}",
+        },
+    }
+    let expanded: toml.Value = expand_toml_value_with_env(parsed, env_map)?
+    let server: ServerConfig = parse_server_config(expanded.clone())?
+    let cors: Option<CorsConfig> = match expanded.get_table("cors") {
+        .Some(ct) => Option.Some(parse_cors_table(ct)?),
+        .None => Option.None,
+    }
+    let upstreams: Vec<UpstreamConfig> = parse_upstreams(expanded.clone())?
+    let auth: Vec<AuthPolicyConfig> = parse_auth_policies(expanded.clone())?
+    let routes: Vec<RouteConfig> = parse_routes(expanded)?
+
+    let cfg: GatewayConfig = GatewayConfig {
+        server,
+        cors,
+        upstreams,
+        auth,
+        routes,
+    }
+    validate_config(cfg.clone())?
+    cfg
+}
+
+pub fn parse_config_toml(raw: str) -> GatewayConfig needs { std.sys.Env } fails { ConfigError } {
+    parse_config_toml_with_env(raw, snapshot_process_env())?
+}
+
+pub fn parse_admin_listen_opt(admin_listen: str) -> Option<(u32, u16)> fails { ConfigError } {
+    let t: str = trim_ascii(admin_listen)
+    if t.len() == 0u64 || eq_ci(t, "off") || eq_ci(t, "none") || eq_ci(t, "disabled") {
+        return Option.None
+    }
+    let .Some((addr, port)) = parse_socket_addr_v4(t.clone()) else {
+        fail ConfigError { message: "Invalid server.admin_listen '$t'" }
+    }
+    Option.Some((addr, port))
+}
+
+priv fn has_upstream(upstreams: Vec<UpstreamConfig>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < upstreams.len() {
+        if upstreams[i].name == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_auth(auth: Vec<AuthPolicyConfig>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < auth.len() {
+        if auth[i].name == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_http_method_str(m: str) -> bool {
+    let n: u64 = m.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if !http.is_tchar(m.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_cors_cfg(scope: str, cors: CorsConfig) fails { ConfigError } {
+    if cors.allow_origins.len() == 0u64 {
+        fail ConfigError { message: "$scope: allow_origins cannot be empty" }
+    }
+    let has_wild: bool = false
+    let i: u64 = 0u64
+    while i < cors.allow_origins.len() {
+        if trim_ascii(cors.allow_origins[i].clone()) == "*" { has_wild = true }
+        i += 1u64
+    }
+    if has_wild && cors.allow_credentials {
+        fail ConfigError {
+            message: "$scope: allow_origins = [\"*\"] cannot be combined with allow_credentials = true",
+        }
+    }
+    let mi: u64 = 0u64
+    while mi < cors.allow_methods.len() {
+        if !validate_http_method_str(trim_ascii(cors.allow_methods[mi].clone())) {
+            fail ConfigError { message: "$scope: invalid allow_methods '${cors.allow_methods[mi]}'" }
+        }
+        mi += 1u64
+    }
+}
+
+pub fn validate_http_url(raw: str) -> (str, u16, str) fails { ConfigError } {
+    let .Some(rest) = strip_prefix_str(raw.clone(), "http://") else {
+        fail ConfigError { message: "URL '$raw' must start with http://" }
+    }
+    let slash: u64 = find_byte_from(rest.clone(), 47u8, 0u64) ?? rest.len()
+    let authority: str = rest[0u64..slash]
+    let path: str = if slash < rest.len() { rest[slash..rest.len()] } else { "/" }
+    if authority.len() == 0u64 {
+        fail ConfigError { message: "URL '$raw' is missing host[:port]" }
+    }
+    let colon: Option<u64> = find_byte_from(authority.clone(), 58u8, 0u64)
+    let (host, port) = match colon {
+        .Some(c) => {
+            let h: str = authority[0u64..c]
+            let .Some(p) = parse_u64_slice(authority.clone(), c + 1u64, authority.len()) else {
+                fail ConfigError { message: "URL '$raw' has invalid port" }
+            }
+            if p == 0u64 || p > 65535u64 {
+                fail ConfigError { message: "URL '$raw' port out of range" }
+            }
+            (h.clone(), p.to_u16())
+        },
+        .None => (authority.clone(), 80u16),
+    }
+    if host.len() == 0u64 {
+        fail ConfigError { message: "URL '$raw' has empty host" }
+    }
+    (host, port, path.clone())
+}
+
+pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
+    let _ = parse_admin_listen_opt(cfg.server.admin_listen.clone())?
+    if !is_valid_header_name(cfg.server.request_id_header.clone()) {
+        fail ConfigError {
+            message: "Invalid server.request_id_header '${cfg.server.request_id_header}'",
+        }
+    }
+    if cfg.server.tls is .Some(tls) {
+        if trim_ascii(tls.cert_file.clone()).len() == 0u64 || trim_ascii(tls.key_file.clone()).len() == 0u64 {
+            fail ConfigError { message: "server.tls requires both non-empty cert_file and key_file" }
+        }
+    }
+    if cfg.cors is .Some(cors) {
+        validate_cors_cfg("global [cors]", cors)?
+    }
+    if cfg.upstreams.len() == 0u64 {
+        fail ConfigError {
+            message: "Configuration must define at least one upstream under [upstreams.<name>]",
+        }
+    }
+
+    let ui: u64 = 0u64
+    while ui < cfg.upstreams.len() {
+        let u: UpstreamConfig = cfg.upstreams[ui].clone()
+        ui += 1u64
+        if u.servers.len() == 0u64 {
+            fail ConfigError { message: "Upstream '${u.name}' must specify at least one server URL" }
+        }
+        let si: u64 = 0u64
+        while si < u.servers.len() {
+            let srv: str = u.servers[si].clone()
+            si += 1u64
+            if strip_prefix_str(srv.clone(), "unix://") is .Some(uds_path) {
+                if uds_path.len() == 0u64 {
+                    fail ConfigError { message: "Upstream '${u.name}' unix:// server path cannot be empty" }
+                }
+            } else {
+                let _ = validate_http_url(srv)?
+            }
+        }
+        if u.health_check is .Some(hc) {
+            if !hc.path.starts_with("/") {
+                fail ConfigError {
+                    message: "Upstream '${u.name}' health_check.path '${hc.path}' must start with '/'",
+                }
+            }
+            if hc.interval_secs == 0u64 {
+                fail ConfigError { message: "Upstream '${u.name}' health_check.interval_secs must be >= 1" }
+            }
+            if hc.oxide_stats_path is .Some(sp) {
+                if !sp.starts_with("/") {
+                    fail ConfigError {
+                        message: "Upstream '${u.name}' health_check.oxide_stats_path '$sp' must start with '/'",
+                    }
+                }
+            }
+        }
+        if u.overload_in_flight_per_worker is .Some(ratio) {
+            if ratio <= 0.0 {
+                fail ConfigError { message: "Upstream '${u.name}' overload_in_flight_per_worker must be > 0.0" }
+            }
+        }
+    }
+
+    let ai: u64 = 0u64
+    while ai < cfg.auth.len() {
+        let p: AuthPolicyConfig = cfg.auth[ai].clone()
+        ai += 1u64
+        let has_up: bool = match (p.upstream.clone(), p.path.clone()) {
+            (.Some(up), .Some(path)) => {
+                if !has_upstream(cfg.upstreams.clone(), up.clone()) {
+                    fail ConfigError { message: "Auth policy '${p.name}' references unknown upstream '$up'" }
+                }
+                if !path.starts_with("/") {
+                    fail ConfigError { message: "Auth policy '${p.name}' path '$path' must start with '/'" }
+                }
+                true
+            },
+            (.Some(_), .None) => fail ConfigError {
+                message: "Auth policy '${p.name}' must specify both 'upstream' and 'path'",
+            },
+            (.None, .Some(_)) => fail ConfigError {
+                message: "Auth policy '${p.name}' must specify both 'upstream' and 'path'",
+            },
+            (.None, .None) => false,
+        }
+        let has_standalone_jwt: bool = match p.jwt.clone() {
+            .Some(j) => j.mode == JwtMode.Standalone,
+            .None => false,
+        }
+        let has_redis: bool = p.redis is .Some(_)
+        if !has_up && !has_standalone_jwt && !has_redis {
+            fail ConfigError {
+                message: "Auth policy '${p.name}' must configure an upstream+path, standalone JWT, or Redis auth source",
+            }
+        }
+        if !validate_http_method_str(p.method.clone()) {
+            fail ConfigError { message: "Auth policy '${p.name}' has invalid method '${p.method}'" }
+        }
+        if p.jwt is .Some(jwt) {
+            let ks: u64 = (if jwt.secret is .Some(_) { 1u64 } else { 0u64 })
+                + (if jwt.public_key_pem is .Some(_) { 1u64 } else { 0u64 })
+                + (if jwt.public_key_file is .Some(_) { 1u64 } else { 0u64 })
+                + (if jwt.jwks_url is .Some(_) { 1u64 } else { 0u64 })
+            if ks != 1u64 {
+                fail ConfigError {
+                    message: "Auth policy '${p.name}' jwt config must specify exactly one of: secret, public_key_pem, public_key_file, or jwks_url",
+                }
+            }
+            if jwt.jwks_url is .Some(url) {
+                let _ = validate_http_url(url)?
+            }
+            if !is_valid_header_name(jwt.header.clone()) {
+                fail ConfigError { message: "Auth policy '${p.name}' invalid jwt.header '${jwt.header}'" }
+            }
+            if !is_valid_header_value(jwt.cache_header_value.clone()) {
+                fail ConfigError { message: "Auth policy '${p.name}' invalid jwt.cache_header_value" }
+            }
+            let ci: u64 = 0u64
+            while ci < jwt.claim_headers.len() {
+                let (cl, dst) = jwt.claim_headers[ci].clone()
+                if trim_ascii(cl).len() == 0u64 {
+                    fail ConfigError { message: "Auth policy '${p.name}' jwt.claim_headers cannot have empty claim" }
+                }
+                if !is_valid_header_name(dst.clone()) {
+                    fail ConfigError { message: "Auth policy '${p.name}' invalid jwt.claim_headers target '$dst'" }
+                }
+                ci += 1u64
+            }
+        }
+        if p.redis is .Some(rc) {
+            if trim_ascii(rc.url.clone()).len() == 0u64 {
+                fail ConfigError { message: "Auth policy '${p.name}' redis.url cannot be empty" }
+            }
+            if trim_ascii(rc.key_template.clone()).len() == 0u64 {
+                fail ConfigError { message: "Auth policy '${p.name}' redis.key_template cannot be empty" }
+            }
+            if !is_valid_header_name(rc.token_header.clone()) {
+                fail ConfigError { message: "Auth policy '${p.name}' invalid redis.token_header" }
+            }
+            if !is_valid_header_value(rc.cache_header_value.clone()) {
+                fail ConfigError { message: "Auth policy '${p.name}' invalid redis.cache_header_value" }
+            }
+        }
+        if p.hmac_signature is .Some(hm) {
+            if hm.secret.len() == 0u64 {
+                fail ConfigError { message: "Auth policy '${p.name}' hmac_signature.secret cannot be empty" }
+            }
+            if !is_valid_header_name(hm.header.clone()) || !is_valid_header_name(hm.timestamp_header.clone()) {
+                fail ConfigError { message: "Auth policy '${p.name}' invalid hmac_signature header name" }
+            }
+        }
+    }
+
+    if cfg.routes.len() == 0u64 {
+        fail ConfigError { message: "Configuration must define at least one route under [[routes]]" }
+    }
+
+    let seen_exact: Vec<str> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < cfg.routes.len() {
+        let r: RouteConfig = cfg.routes[ri].clone()
+        match (r.exact.clone(), r.prefix.clone()) {
+            (.Some(ex), .None) => {
+                if !ex.starts_with("/") {
+                    fail ConfigError { message: "Route #$ri exact path '$ex' must start with '/'" }
+                }
+                let sig: str = "$ex|${join_strs(r.methods.clone(), ",")}"
+                let si: u64 = 0u64
+                while si < seen_exact.len() {
+                    if seen_exact[si] == sig {
+                        fail ConfigError { message: "Duplicate exact route for path '$ex'" }
+                    }
+                    si += 1u64
+                }
+                seen_exact.push(sig)
+            },
+            (.None, .Some(pf)) => {
+                if !pf.starts_with("/") {
+                    fail ConfigError { message: "Route #$ri prefix path '$pf' must start with '/'" }
+                }
+            },
+            (.Some(_), .Some(_)) => fail ConfigError {
+                message: "Route #$ri cannot specify both 'exact' and 'prefix'",
+            },
+            (.None, .None) => fail ConfigError {
+                message: "Route #$ri must specify either 'exact' and 'prefix'",
+            },
+        }
+        if !has_upstream(cfg.upstreams.clone(), r.upstream.clone()) {
+            fail ConfigError { message: "Route #$ri references unknown upstream '${r.upstream}'" }
+        }
+        if r.auth is .Some(an) {
+            if !has_auth(cfg.auth.clone(), an.clone()) {
+                fail ConfigError { message: "Route #$ri references unknown auth policy '$an'" }
+            }
+        }
+        if r.rate_limit is .Some(rl) {
+            if rl.requests_per_sec <= 0.0 || rl.burst == 0u32 {
+                fail ConfigError { message: "Route #$ri rate_limit requires requests_per_sec > 0 and burst > 0" }
+            }
+            if rl.key != "ip" && strip_prefix_str(rl.key.clone(), "header:") is .None {
+                fail ConfigError { message: "Route #$ri rate_limit.key '${rl.key}' must be 'ip' or 'header:<name>'" }
+            }
+            if strip_prefix_str(rl.key.clone(), "header:") is .Some(h) {
+                if !is_valid_header_name(h.clone()) {
+                    fail ConfigError { message: "Route #$ri invalid rate_limit header '$h'" }
+                }
+            }
+        }
+        if r.cache is .Some(rc) {
+            if rc.ttl_secs == 0u64 {
+                fail ConfigError { message: "Route #$ri cache.ttl_secs must be >= 1" }
+            }
+            if rc.max_body_bytes == 0u64 {
+                fail ConfigError { message: "Route #$ri cache.max_body_bytes must be > 0" }
+            }
+        }
+        if r.cors is .Some(cors) {
+            validate_cors_cfg("Route #$ri [routes.cors]", cors)?
+        }
+        ri += 1u64
+    }
+}
