@@ -90,6 +90,7 @@ OXIDE_UNIX_SOCKET=/run/oxide/app.sock # optional, for a gateway on the same host
 | `upstreams.*.pool_idle_timeout_secs` | `50` | Keep it below OxidePHP's 60 s |
 | `upstreams.*.pool_max_idle_per_host` | `256` | Per CPU core. Too low a value reopens connections under load until ports run out |
 | `upstreams.*.retries` | `1` | Other nodes to try. `0` turns failover off |
+| `auth.*.cache_by_uri` | `false` | Set to `true` if the auth service decides by URL. Otherwise a cached "allow" applies to every URL. Not available with `redis` |
 
 Paths containing `.` or `..` segments, plain or percent-encoded, are answered with `400`: PHP could resolve them to a route with different rules.
 

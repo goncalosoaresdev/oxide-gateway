@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Six libc socket functions are now declared in `package.blood`.
 
 ### Added
+- `auth.*.cache_by_uri`: caches auth decisions per URL, for auth services that decide by URL.
 - `server.trusted_proxies`, `server.keepalive_timeout_secs`, `server.drain_grace_secs`.
 - `tests/integration`: the gateway image against real OxidePHP containers, also in CI.
 

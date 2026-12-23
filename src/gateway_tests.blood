@@ -447,63 +447,45 @@ priv fn test_h2_req(
     TestHttpReply { status: ur.status, headers: ur.headers, body: ur.body }
 }
 
-priv fn serve_test_h1_conn(
-    raw_c: i32,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    handler: |InboundRequest| -> GatewayResponse from { handler },
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    loop {
-        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
-            a.load(std.sync.Ordering.Acquire)
-        })
-        if s_now { break }
-        if rx.len() > 0u64 {
-            match try_parse_h1_request(rx.view_of(), 4u64 * 1024u64 * 1024u64) {
-                H1ParseStep.Ready { req, consumed, keep_alive } => {
-                    if consumed >= rx.len() { rx.clear() } else {
-                        let rem: Vec<u8> = rx.view_of()[consumed..rx.len()].to_vec()
-                        rx.clear(); rx.push_bytes(rem.view_of())
-                    }
-                    let resp: GatewayResponse = handler(req)
-                    tx.clear()
-                    write_gateway_response_h1(mut tx, resp, !keep_alive)
-                    let ok_s: bool = try { send_all_deadline_srv(raw_c, tx, monotonic_ns() + 5_000_000_000u64)?; true } catch { _ => false }
-                    if !ok_s || !keep_alive { break }
-                    continue
-                },
-                H1ParseStep.Refused { .. } => break,
-                H1ParseStep.More => (),
-            }
-        }
-        let n: i64 = recv_some_srv(raw_c, mut rx, 16384u64, monotonic_ns() + 500_000_000u64)
-        if n == 0i64 { break }
-        if n < 0i64 {
-            let s2: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
-                a.load(std.sync.Ordering.Acquire)
-            })
-            if s2 { break }
+priv struct MockConn { pub fd: i32, pub rx: std.bytes.Bytes }
+
+/// Answers every whole request in `c.rx`. `false` when the connection is finished.
+priv fn mock_answer(mut c: MockConn, handler: |InboundRequest| -> GatewayResponse from { handler }) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    while c.rx.len() > 0u64 {
+        match try_parse_h1_request(c.rx.view_of(), 4u64 * 1024u64 * 1024u64) {
+            H1ParseStep.Ready { req, consumed, keep_alive } => {
+                c.rx.consume(consumed)
+                let resp: GatewayResponse = handler(req)
+                tx.clear()
+                write_gateway_response_h1(mut tx, resp, !keep_alive)
+                let sent: bool = try { send_all_deadline_srv(c.fd, tx, monotonic_ns() + 5_000_000_000u64)?; true } catch { _ => false }
+                if !sent || !keep_alive { return false }
+            },
+            H1ParseStep.Refused { .. } => return false,
+            H1ParseStep.More => return true,
         }
     }
-    let cf: std.os.Fd = std.os.from_raw(raw_c)
-    std.sys.Net.close_quiet(move cf)
+    true
 }
 
-priv fn run_mock_uds_h1_loop(
+/// A keep-alive HTTP/1.1 upstream. Like OxidePHP it serves all its connections side by side, so an
+/// idle one never holds up another. Handlers run one at a time.
+priv fn run_mock_h1_loop(
     move lfd: std.os.Fd,
+    uds: bool,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     handler: |InboundRequest| -> GatewayResponse from { handler },
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let raw_lfd: i32 = std.os.into_raw(move lfd)
-    defer {
-        let f: std.os.Fd = std.os.from_raw(raw_lfd)
-        std.sys.Net.close_quiet(move f)
-    }
+    defer std.sys.Net.close_quiet(move std.os.from_raw(raw_lfd))
     let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
     defer { let _ = std.sys.Poll.close(mut poller) ?? () }
-    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
+    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let conns: Vec<MockConn> = Vec.new<MockConn>()
 
     loop {
         let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
@@ -511,51 +493,37 @@ priv fn run_mock_uds_h1_loop(
         })
         if s_now { break }
         let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
-        if n == 0u64 { continue }
-        loop {
-            let lf: std.os.Fd = std.os.from_raw(raw_lfd)
-            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.accept(lf)?) } catch { _ => Option.None }
-            let _ = std.os.into_raw(move lf)
-            let .Some(cfd) = move acc else { break }
-            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
-            let raw_c: i32 = std.os.into_raw(move cfd)
-            serve_test_h1_conn(raw_c, stop, |req: InboundRequest| -> GatewayResponse { handler(req) })
+        let k: u64 = 0u64
+        while k < n {
+            let tok: u64 = evs[k].token.raw
+            k += 1u64
+            if tok == 0u64 {
+                loop {
+                    let lf: std.os.Fd = std.os.from_raw(raw_lfd)
+                    let acc: Option<std.os.Fd> = try { Option.Some(if uds { std.sys.Unix.accept(lf)? } else { std.sys.Net.accept_nonblocking(lf)? }) } catch { _ => Option.None }
+                    let _ = std.os.into_raw(move lf)
+                    let .Some(cfd) = move acc else { break }
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
+                    let raw_c: i32 = std.os.into_raw(move cfd)
+                    conns.push(MockConn { fd: raw_c, rx: std.bytes.Bytes.new() })
+                    let id: u64 = conns.len()
+                    let _ = try { std.sys.Poll.register(mut poller, raw_c, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; () } catch { _ => () }
+                }
+                continue
+            }
+            let i: u64 = tok - 1u64
+            let fd: i32 = conns[i].fd
+            if fd < 0i32 { continue }
+            let got: i64 = recv_some_srv(fd, mut conns[i].rx, 65536u64, monotonic_ns() + 1_000_000u64)
+            let open: bool = got > 0i64 && mock_answer(mut conns[i], |req: InboundRequest| -> GatewayResponse { handler(req) })
+            if !open {
+                let _ = std.sys.Poll.deregister(mut poller, fd) ?? ()
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                conns[i].fd = -1i32
+            }
         }
     }
-}
-
-priv fn run_mock_h1_loop(
-    move lfd: std.os.Fd,
-    stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    handler: |InboundRequest| -> GatewayResponse from { handler },
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let raw_lfd: i32 = std.os.into_raw(move lfd)
-    defer {
-        let f: std.os.Fd = std.os.from_raw(raw_lfd)
-        std.sys.Net.close_quiet(move f)
-    }
-    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
-    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
-    let _ = try { std.sys.Poll.register(mut poller, raw_lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; () } catch { _ => return }
-    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
-
-    loop {
-        let s_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
-            a.load(std.sync.Ordering.Acquire)
-        })
-        if s_now { break }
-        let n: u64 = try { std.sys.Poll.wait(mut poller, mut evs, Option.Some(50_000_000u64))? } catch { _ => 0u64 }
-        if n == 0u64 { continue }
-        loop {
-            let lf: std.os.Fd = std.os.from_raw(raw_lfd)
-            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(lf)?) } catch { _ => Option.None }
-            let _ = std.os.into_raw(move lf)
-            let .Some(cfd) = move acc else { break }
-            let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; () } catch { _ => () }
-            let raw_c: i32 = std.os.into_raw(move cfd)
-            serve_test_h1_conn(raw_c, stop, |req: InboundRequest| -> GatewayResponse { handler(req) })
-        }
-    }
+    for c in conns { if c.fd >= 0i32 { std.sys.Net.close_quiet(move std.os.from_raw(c.fd)) } }
 }
 
 // =========================================================================
@@ -621,7 +589,7 @@ auth = \"verify\"
                 let ac: std.sync.Shared<std.sync.Atomic<u64>> = auth_calls.share()
                 defer ac.release()
                 if up_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         if req.path == "/internal/verify" {
                             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ac, |a: std.sync.Atomic<u64>| {
                                 let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -784,7 +752,7 @@ upstream = \"oxide_php\"
                 let dr: std.sync.Shared<std.sync.Atomic<bool>> = draining1.share()
                 defer dr.release()
                 if ch1.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         let is_d: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(dr, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Relaxed) })
                         if req.path == "/healthz" && is_d {
                             return GatewayResponse {
@@ -802,7 +770,7 @@ upstream = \"oxide_php\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if ch2.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         if req.path == "/healthz" {
                             return GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("{\"status\":\"ok\"}") }
                         }
@@ -928,7 +896,7 @@ auth = \"jwt_only\"
                 let fu: std.sync.Shared<std.sync.Atomic<bool>> = fail_upstream.share()
                 defer fu.release()
                 if up_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         if req.path == "/api/mutate" {
                             return GatewayResponse {
                                 status: 200u16,
@@ -1127,7 +1095,7 @@ X-Config-Gen = \"v2\"
                 let ov: std.sync.Shared<std.sync.Atomic<bool>> = overloaded.share()
                 defer ov.release()
                 if up_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         let dl: str = headers_get(req.headers, "x-oxide-deadline-ms") ?? "missing"
                         let is_ov: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(ov, |a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Relaxed) })
                         let load_hdr: str = if is_ov { "in_flight=12, workers=4, draining=0" } else { "in_flight=1, workers=4, draining=0" }
@@ -1246,7 +1214,7 @@ upstream = \"hedged_app\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if uds_ch.try_recv() is .Ok(lfd) {
-                    run_mock_uds_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, true, sf, |_req: InboundRequest| -> GatewayResponse {
                         GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-uds") }
                     })
                 }
@@ -1256,7 +1224,7 @@ upstream = \"hedged_app\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if slow_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |_req: InboundRequest| -> GatewayResponse {
                         std.time.sleep(std.time.millis(350i64))
                         GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-slow") }
                     })
@@ -1267,7 +1235,7 @@ upstream = \"hedged_app\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if fast_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |_req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |_req: InboundRequest| -> GatewayResponse {
                         GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("from-fast") }
                     })
                 }
@@ -1441,7 +1409,7 @@ upstream = \"app\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if up_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         let proto: str = headers_get(req.headers, "x-forwarded-proto") ?? "none"
                         GatewayResponse { status: 200u16, headers: Vec.new(), body: std.bytes.of_str("proto=$proto") }
                     })
@@ -1728,7 +1696,7 @@ auth = \"tiered\"
                 let ac: std.sync.Shared<std.sync.Atomic<u64>> = up_auth_calls.share()
                 defer ac.release()
                 if up_ch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
                         if req.path == "/internal/verify" {
                             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ac, |a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
                             return GatewayResponse {
@@ -1862,6 +1830,33 @@ upstream = \"a\"
     assert contains_str(msg, "OxidePHP speaks HTTP/1.1")
 }
 
+test "cache_by_uri is refused where the URL cannot be part of every stored decision" {
+    let tail: str = "
+[upstreams.a]
+servers = [\"http://127.0.0.1:9001\"]
+[auth.p]
+upstream = \"a\"
+path = \"/verify\"
+forward_headers = [\"Authorization\"]
+cache_ttl_secs = 30
+cache_by_uri = true
+"
+    let route: str = "
+[[routes]]
+prefix = \"/\"
+upstream = \"a\"
+auth = \"p\"
+"
+    let ok: GatewayConfig = parse_config_toml_with_env("$tail$route", Map.new<str, str>())?
+    assert ok.auth[0u64].cache_by_uri
+    let redis: str = "[auth.p.redis]\nurl = \"redis://127.0.0.1:6379\"\nkey_template = \"k:{token_sha256}\"\n"
+    let msg: str = try {
+        let _ = parse_config_toml_with_env("$tail$redis$route", Map.new<str, str>())?
+        ""
+    } catch { ConfigError { message } => message }
+    assert contains_str(msg, "cache_by_uri")
+}
+
 /// Sends a request and drops the connection without waiting for the answer.
 priv fn test_send_and_leave(port: u16, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd_opt: Option<std.os.Fd> = try {
@@ -1895,6 +1890,19 @@ forward_headers = [\"Authorization\"]
 cache_key_headers = [\"Authorization\"]
 [auth.verify.copy_response_headers]
 x-user-id = \"X-User-Id\"
+[auth.per_url]
+upstream = \"app\"
+path = \"/verify\"
+forward_headers = [\"Authorization\"]
+cache_key_headers = [\"Authorization\"]
+cache_by_uri = true
+cache_ttl_secs = 30
+[auth.per_url.expose_response_headers]
+x-auth-cache = \"X-Auth-Cache\"
+[[routes]]
+prefix = \"/per-url\"
+upstream = \"app\"
+auth = \"per_url\"
 [[routes]]
 prefix = \"/cached\"
 upstream = \"app\"
@@ -1919,7 +1927,13 @@ upstream = \"app\"
                 let sf: std.sync.Shared<std.sync.Atomic<bool>> = stop.share()
                 defer sf.release()
                 if uch.try_recv() is .Ok(lfd) {
-                    run_mock_h1_loop(move lfd, sf, |req: InboundRequest| -> GatewayResponse {
+                    run_mock_h1_loop(move lfd, false, sf, |req: InboundRequest| -> GatewayResponse {
+                        if req.path == "/verify" && contains_str(headers_get(req.headers, "x-original-uri") ?? "", "secret") {
+                            return GatewayResponse { status: 403u16, headers: Vec.new(), body: Vec.new() }
+                        }
+                        if req.path == "/verify" {
+                            return GatewayResponse { status: 200u16, headers: [HeaderPair { name: "x-auth-cache", value: "MISS" }], body: Vec.new() }
+                        }
                         if req.path.starts_with("/late/") { std.time.sleep(std.time.millis(2i64)) }
                         let uid: str = headers_get(req.headers, "x-user-id") ?? "none"
                         let ip: str = headers_get(req.headers, "x-forwarded-for") ?? "none"
@@ -1956,6 +1970,12 @@ upstream = \"app\"
             ])
             let r_dots: TestHttpReply = test_http_get_or_500(pub_port, "/open/../private/x", Vec.new())
 
+            let who: Vec<HeaderPair> = [HeaderPair { name: "authorization", value: "Bearer t" }]
+            let r_url_a: TestHttpReply = test_http_get_or_500(pub_port, "/per-url/a", who)
+            let r_url_secret: TestHttpReply = test_http_get_or_500(pub_port, "/per-url/secret", who)
+            let r_url_query: TestHttpReply = test_http_get_or_500(pub_port, "/per-url/a?show=secret", who)
+            let r_url_again: TestHttpReply = test_http_get_or_500(pub_port, "/per-url/a", who)
+
             // A client that left must not have its answer reach whoever takes over the slot.
             let mixed: u64 = 0u64
             let i: u64 = 0u64
@@ -1979,6 +1999,11 @@ upstream = \"app\"
             assert contains_str(std.text.from_utf8_lossy(r_plain.body.view_of()), "path=/cached/b;")
             assert contains_str(std.text.from_utf8_lossy(r_open.body.view_of()), "uid=none;ip=127.0.0.1;")
             assert r_dots.status == 400u16
+            assert r_url_a.status == 200u16
+            assert r_url_secret.status == 403u16
+            assert r_url_query.status == 403u16
+            assert r_url_again.status == 200u16
+            assert headers_get(r_url_again.headers, "x-auth-cache") == Option.Some("GATEWAY-HIT")
             assert mixed == 0u64
             assert contains_str(std.text.from_utf8_lossy(r_stats.body.view_of()), "\"in_flight\":0,\"active_connections\"")
         }

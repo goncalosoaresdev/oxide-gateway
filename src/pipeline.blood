@@ -370,7 +370,7 @@ priv fn auth_begin(mut sh: Shard, st: GatewayState, snap: RuntimeSnapshot, ei: u
     let e: u64 = ei.to_u64()
     let cached: bool = std.sync.Shared.with<CompiledAuthPolicy, bool>(snap.auth_policies[a], |p: CompiledAuthPolicy| -> bool {
         sharded_inc(p.total_checks, sh.id.to_u64())
-        if p.cache_enabled { sh.exs[e].auth_key = auth_compute_cache_key_hex(p, sh.exs[e].pairs) }
+        if p.cache_enabled { sh.exs[e].auth_key = auth_compute_cache_key_hex(p, sh.exs[e].pairs, compute_target_path_and_query(sh.exs[e].path, sh.exs[e].query, Option.None)) }
         p.cache_enabled
     })
     if cached { auth_compete(mut sh, st, snap, ei, a, false) } else { auth_run(mut sh, st, snap, ei, a) }

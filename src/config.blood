@@ -125,6 +125,8 @@ pub struct AuthPolicyConfig {
     pub forward_headers: Vec<str>,
     pub original_uri_header: Option<str>,
     pub cache_key_headers: Vec<str>,
+    /// Caches decisions per URL, for auth services that look at `original_uri_header`.
+    pub cache_by_uri: bool,
     pub cache_ttl_secs: u64,
     pub respect_cache_control: bool,
     pub cache_max_entries: u64,
@@ -605,6 +607,7 @@ priv fn parse_auth_policies(doc: toml.Value) -> Vec<AuthPolicyConfig> fails { Co
             forward_headers: tbl_get_str_array(at.clone(), "forward_headers", Vec.new())?,
             original_uri_header: orig_uri_hdr,
             cache_key_headers: tbl_get_str_array(at.clone(), "cache_key_headers", Vec.new())?,
+            cache_by_uri: tbl_get_bool(at.clone(), "cache_by_uri", false)?,
             cache_ttl_secs: tbl_get_u64(at.clone(), "cache_ttl_secs", 0u64)?,
             respect_cache_control: tbl_get_bool(at.clone(), "respect_cache_control", true)?,
             cache_max_entries: tbl_get_u64(at.clone(), "cache_max_entries", 50_000u64)?,
@@ -963,6 +966,9 @@ pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
                 }
                 ci += 1u64
             }
+        }
+        if p.cache_by_uri && p.redis is .Some(_) {
+            fail ConfigError { message: "Auth policy '${p.name}': cache_by_uri cannot be combined with redis, whose entries hold for every URL" }
         }
         if p.redis is .Some(rc) {
             if trim_ascii(rc.url.clone()).len() == 0u64 {

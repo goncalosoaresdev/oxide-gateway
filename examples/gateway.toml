@@ -114,6 +114,9 @@ timeout_ms = 2000
 forward_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
 original_uri_header = "X-Original-URI"
 cache_key_headers = ["Authorization", "X-Tenant-Id", "X-Workspace-Id"]
+# Set to true if the auth service decides by URL (X-Original-URI), not only by who is asking.
+# Otherwise a cached "allow" for one URL also applies to the others. Not available with redis.
+# cache_by_uri = true
 cache_ttl_secs = 15
 # Note: Laravel/Symfony returns `Cache-Control: no-cache, private` by default.
 # Keep `false` to cache for `cache_ttl_secs` regardless, or set `true` and emit

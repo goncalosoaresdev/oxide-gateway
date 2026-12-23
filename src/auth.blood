@@ -61,6 +61,7 @@ pub struct CompiledAuthPolicy {
     pub forward_headers: Vec<str>,
     pub original_uri_header: Option<str>,
     pub cache_key_headers: Vec<str>,
+    pub cache_by_uri: bool,
     pub cache_ttl_secs: u64,
     pub respect_cache_control: bool,
     pub gateway_cache_hit_value: str,
@@ -294,6 +295,7 @@ pub fn compile_auth_policy(
         forward_headers,
         original_uri_header,
         cache_key_headers,
+        cache_by_uri: cfg.cache_by_uri,
         cache_ttl_secs: cfg.cache_ttl_secs,
         respect_cache_control: cfg.respect_cache_control,
         gateway_cache_hit_value: cfg.gateway_cache_hit_value.clone(),
@@ -395,7 +397,8 @@ pub fn auth_policy_stats(policy: CompiledAuthPolicy) -> AuthPolicyStats {
 }
 
 /// Computes a 64-char lowercase hex BLAKE3 digest of policy name + normalized cache key headers.
-pub fn auth_compute_cache_key_hex(policy: CompiledAuthPolicy, req_headers: Vec<HeaderPair>) -> str {
+/// `uri` is the path and query the auth service is told about.
+pub fn auth_compute_cache_key_hex(policy: CompiledAuthPolicy, req_headers: Vec<HeaderPair>, uri: str) -> str {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
     buf.push_str(policy.name.clone())
     buf.push_byte(0u8)
@@ -410,6 +413,7 @@ pub fn auth_compute_cache_key_hex(policy: CompiledAuthPolicy, req_headers: Vec<H
         buf.push_byte(0u8)
         i += 1u64
     }
+    if policy.cache_by_uri { buf.push_str(uri) }
     let digest: [u8; 32] = std.hash.blake3(buf.view_of())
     hex_encode_lower(digest[0u64..32u64])
 }
